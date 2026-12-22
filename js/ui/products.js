@@ -15,6 +15,7 @@ import { esc, ico, openSheet, closeSheet, toast, sysAlert } from './sheets.js';
 import { shelfSeeded, DEFAULT_PD, ROLE_LABEL, ROLE_ORDER, TRAIT_DEFS, TRAIT_MAP, cleanTraits, traitsOf, hasTrait, statusOf, isSchedActive,
          normalStatusOf, normalizeStatuses, weeksOpen, prodUsageCount, emptyLogRows, visNotes, capsOf, ESSENTIAL_CAPS, ROLE_MAP, inferRole } from '../model/products.js';
 import { updateProfile } from '../model/profile.js';
+import { DEFAULT_CONSUMABLES, loadConsumables, consState, pickFor } from '../model/consumables.js';
 import { syncRegimen } from '../model/regimen.js';
 import { localMarkRunOut, localUnGone, localUndoRunOut, localToggleLow, onShopLocalChange, shopLocalChange, shopSig } from '../ai/apply.js';
 import { buildSkincareContext } from '../ai/context.js';
@@ -174,6 +175,28 @@ export function localRestoreProduct(store, id, today) {
     if (!isSchedActive(p, PS[id] || (p.statuses || [])[0])) { PS[id] = normalStatusOf(p); store.ls(K.prods, PS); }
     after(store, '恢复：' + p.name, '「' + p.name + '」又拿回来用了', today);
     return p;
+}
+
+// ══ 日用品(非护肤消耗品):读写都只动 profile.consumables,不碰护肤货架/方案 ══
+function consList(pr) { return Array.isArray(pr.consumables) ? pr.consumables : DEFAULT_CONSUMABLES.map(c => Object.assign({}, c)); }
+function consSave(store, fn) { return updateProfile(store, pr => { pr.consumables = fn(consList(pr)); }); }
+export function localConsToggleLow(store, id) { return consSave(store, list => list.map(c => c.id === id ? Object.assign({}, c, { low: !c.low }) : c)); }
+export function localConsGone(store, id) { return consSave(store, list => list.map(c => c.id === id ? Object.assign({}, c, { gone: true, low: false }) : c)); }
+export function localConsUnGone(store, id) { return consSave(store, list => list.map(c => c.id === id ? Object.assign({}, c, { gone: false, low: false }) : c)); }
+export function localConsAdd(store, name, note) { return consSave(store, list => list.concat([{ id: 'cons_' + store.now(), name: String(name || '').trim().slice(0, 60), note: String(note || '').trim().slice(0, 80), gone: false, low: false }])); }
+export function localConsRemove(store, id) { return consSave(store, list => list.filter(c => c.id !== id)); }
+export function openConsAddSheet(app) {
+    openSheet({ id: 'cons-add-sheet', title: '添加日用品', html:
+        `<label class="field"><span>名字</span><input type="text" id="c-name" maxlength="60" placeholder="比如：牙膏、牙线、洗发水" autocomplete="off"></label>
+         <label class="field"><span>备注（选填）</span><input type="text" id="c-note" maxlength="80" autocomplete="off"></label>`,
+        focus: '#c-name',
+        actions: [{ label: '取消' }, { label: '添加', primary: true, keep: true, fn: ov => {
+            const name = ov.querySelector('#c-name').value.trim();
+            if (!name) { toast('先写个名字'); ov.querySelector('#c-name').focus(); return; }
+            localConsAdd(app.store, name, ov.querySelector('#c-note').value);
+            closeSheet('cons-add-sheet');
+            app.renderAll();
+        } }] });
 }
 
 // ══ 照片:压到长边 max、JPEG,别上传原图 ═══════════════════════════════════════════════════
@@ -780,6 +803,25 @@ export function render(app) {
             <span class="prod-main"><span class="prod-name">${esc(p.name)}</span>
                 <span class="prod-sub"><span class="prod-state"><i class="dot ${tone}"></i>${esc(state)}</span><span class="meta nowrap">${esc(rowMeta(W, p))}</span></span></span></a>`;
     };
+    const cons = loadConsumables(W.profile);
+    const consRow = c => {
+        const st = consState(c), pick = (st === 'low' || st === 'gone') ? pickFor(c.id) : null;
+        const tone = st === 'gone' ? 'hollow' : st === 'low' ? 'caution' : 'ok';
+        const stateTxt = st === 'gone' ? '用完了' : st === 'low' ? '快用完' : '在用';
+        return `<div class="row" data-cons="${esc(c.id)}">
+            <span class="row-main">
+                <span class="lede">${esc(c.name)}</span>
+                <span class="note"><i class="dot ${tone}"></i>${esc(stateTxt)}${c.note ? ' · ' + esc(c.note) : ''}</span>
+                ${pick && (st === 'low' || st === 'gone') ? `<span class="note ink">${st === 'low' ? '快用完了，' : '用完了，'}建议买：${pick.name ? esc(pick.name) + '。' : ''}${esc(pick.why)}</span>` : ''}
+            </span>
+            <span class="btn-row">
+                ${st === 'gone'
+                    ? `<button type="button" class="btn-link" data-cact="ungone">买回来了</button>`
+                    : `<button type="button" class="btn-link" data-cact="low">${st === 'low' ? '还够用' : '快用完了'}</button><button type="button" class="btn-link" data-cact="gone">用完了</button>`}
+                <button type="button" class="btn-link quiet" data-cact="rm">删掉</button>
+            </span>
+        </div>`;
+    };
     return `<div class="title-row"><h1 class="page-title" id="products-h">${esc(title)}</h1><span class="meta" id="pr-count">${live.length ? live.length + ' 支' : ''}</span></div>
         <div class="pr-top btn-row">${canPhoto ? `<label class="btn file-btn" id="pr-scan">${ico('camera')}拍成分表<input type="file" accept="image/*" id="pr-scan-in"></label>` : ''}
             <button type="button" class="${canPhoto ? 'btn-link quiet' : 'btn'}" id="pr-add">${canPhoto ? '手动添加' : ico('plus') + '添加产品'}</button></div>
@@ -788,6 +830,11 @@ export function render(app) {
         <section class="sec" id="pr-shelf">
             <div class="sec-h"><h2 class="pr-h">货架</h2><span class="meta">${live.length ? '按在流程里的位置排' : ''}</span></div>
             ${live.length ? `<div class="prods">${live.map(row).join('')}</div>` : `<div class="empty" id="pr-empty-shelf"><p class="lede">货架还是空的。</p><p class="note">先放一支洁面和一支保湿，今晚就能排。</p><div class="btn-row"><button type="button" class="btn" data-go="add">添加</button></div></div>`}
+        </section>
+        <section class="sec" id="pr-cons">
+            <div class="sec-h"><h2 class="pr-h">日用品</h2><span class="meta">牙膏这些，用完提醒买</span></div>
+            ${cons.length ? `<div class="rows">${cons.map(consRow).join('')}</div>` : `<div class="empty"><p class="note">还没有日用品。</p></div>`}
+            <div class="btn-row"><button type="button" class="btn-link" id="pr-cons-add">添加日用品</button></div>
         </section>
         ${dropped.length ? `<details class="fold sec" id="pr-dropped"><summary><span class="fold-sum"><span class="lede">不要了的（${dropped.length}）</span></span></summary><div class="fold-body rows">${dropped.map(p =>
             `<div class="row"><span class="row-main"><span class="lede">${esc(p.name)}</span>${p.dropped && p.dropped.why ? `<span class="note">${esc(p.dropped.why)}</span>` : (!p.hidden ? '<span class="note">备用</span>' : '')}</span><button type="button" class="btn-link" data-restore="${esc(p.id)}">恢复</button></div>`).join('')}</div></details>` : ''}
@@ -808,6 +855,18 @@ export function mount(root, app) {
         app.renderAll();
         toast('「' + ((r && r.def && r.def.name) || '它') + '」放回货架了，开封日记今天');
     }));
+    const cadd = root.querySelector('#pr-cons-add');
+    if (cadd) cadd.addEventListener('click', () => openConsAddSheet(app));
+    root.querySelectorAll('[data-cons]').forEach(rowEl => {
+        rowEl.querySelectorAll('[data-cact]').forEach(b => b.addEventListener('click', () => {
+            const id = rowEl.dataset.cons, act = b.dataset.cact;
+            if (act === 'low') localConsToggleLow(app.store, id);
+            else if (act === 'gone') localConsGone(app.store, id);
+            else if (act === 'ungone') localConsUnGone(app.store, id);
+            else if (act === 'rm') localConsRemove(app.store, id);
+            app.renderAll();
+        }));
+    });
     const lb = root.querySelector('#pr-label-box');
     if (lb) lb.querySelectorAll('[data-lbl]').forEach(b => b.addEventListener('click', () => labelAct(app, b.dataset.lbl)));
     // 顾问开通状态还没核过:核完了再画一遍「要不要买」那一行的现状(不打断她)
