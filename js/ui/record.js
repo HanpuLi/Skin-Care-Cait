@@ -19,6 +19,7 @@ import { openSheet, closeSheet, toast, esc, ico, sysConfirm } from './sheets.js'
 import { dataNoticeSeen, openDataNotice, invalidateChatCtx, askAdvisor } from './advisor.js';
 import { navRow } from './settings.js';
 import { faceHtml, bindFace, spotsByZone, heatData, heatTone } from './facemap.js';
+import { VIEW_NAME } from '../model/photos.js';
 import { openCapture, canAnalyze, analyzeBlocked, photoAnalysisOn, addSimplePhoto, loadDayPhoto, applySuggest, suggestText, suggestOf } from './capture.js';
 
 export const id = 'record';
@@ -57,20 +58,15 @@ function tagsHtml(en) {
 }
 // 缩略图读到了才显示(外面的 button 也一起显示,不然留一个空的 44px 按钮)
 function showThumb(img, url) { img.src = url; img.hidden = false; const b = img.closest && img.closest('.thumb-b'); if (b) b.hidden = false; }
-// 看大图(v1 对照缺口 3):全宽一张;这天这台设备上正 / 左 / 右有不止一张就给切换(按钮 ≥44px),只有一张就单张
-const PH_VIEWS = [['front', '正脸'], ['left', '左脸'], ['right', '右脸']];
+// 看大图(v1 对照缺口 3):全宽一张;这天这台设备上有不止一张就给切换(按钮 ≥44px),只有一张就单张。拍了很多张时按钮折行排
 async function openPhotoView(app, date) {
-    const got = [];
-    for (const [v, name] of PH_VIEWS) {
-        let u = null;
-        try { u = (await app.photos.get(date, v)) || (v === 'front' ? await app.photos.get(date) : null); } catch (e) { u = null; }
-        if (u) got.push({ v, name, u });
-    }
+    let got = [];
+    try { got = (await app.photos.day(date)).map(x => ({ v: x.view + (x.n > 1 ? x.n : ''), name: VIEW_NAME[x.view] + (x.n > 1 ? ' ' + x.n : ''), u: x.dataUrl })); } catch (e) { got = []; }
     if (!got.length) { toast('这张照片读不出来'); return null; }
     const alt = d => mdOf(date) + '的' + d + '照片';
     const ov = openSheet({ id: 'photo-view', title: mdOf(date) + '的照片', actions: [{ label: '好', primary: true }],
-        html: `<img class="photo-full" id="ph-img" alt="${esc(alt(got[0].name))}">${got.length > 1 ? `<div class="seg ph-seg" role="group" aria-label="看哪一张">${got.map((g, i) =>
-            `<button type="button" data-ph="${i}" aria-pressed="${i === 0}" id="ph-v-${g.v}">${esc(g.name)}</button>`).join('')}</div>` : ''}` });
+        html: `<img class="photo-full" id="ph-img" alt="${esc(alt(got[0].name))}">${got.length > 1 ? `<div class="${got.length > 3 ? 'chips' : 'seg'} ph-seg" role="group" aria-label="看哪一张">${got.map((g, i) =>
+            `<button type="button"${got.length > 3 ? ' class="chip"' : ''} data-ph="${i}" aria-pressed="${i === 0}" id="ph-v-${g.v}">${esc(g.name)}</button>`).join('')}</div>` : ''}` });
     const img = ov.querySelector('#ph-img'); img.src = got[0].u;
     ov.addEventListener('click', e => {
         const b = e.target && e.target.closest && e.target.closest('[data-ph]'); if (!b) return;
@@ -446,7 +442,7 @@ function quickHtml(app, W, P, analyze) {
     // ① 随时记一笔
     h += `<section class="rec-quick" aria-labelledby="rec-q-l"><label for="rec-q" id="rec-q-l" class="rec-q-l">今天皮肤怎么样？</label>
         <textarea id="rec-q" rows="2" placeholder="一句话就行，比如：下巴两颗红痘，T 区干净了点">${esc(ui.draft)}</textarea>
-        <div class="rec-q-acts">${analyze ? `<button type="button" class="btn" data-act="capture">${ico('camera')}拍一张</button>`
+        <div class="rec-q-acts">${analyze ? `<button type="button" class="btn" data-act="capture">${ico('camera')}拍照</button>`
             : `<label class="btn file-btn">${ico('camera')}拍一张<input type="file" accept="image/*" id="rec-file" aria-label="拍一张"></label>`}
             <button type="button" class="btn btn-primary" data-act="note" id="rec-q-go">记下</button></div>`;
     if (ui.parsed && ui.parsed.date === t) {
@@ -476,7 +472,7 @@ function photosHtml(app, W, P, analyze) {
     let h = '';
     // ⑦ 照片分析
     const pa = (W.journal || []).filter(e => e && e.photoAssess && e.photoAssess.usable !== false && e.date <= t).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 4);
-    h += `<section class="sec" id="rec-photos"><div class="sec-h"><span class="sec-t">拍照分析</span>${analyze ? '<button type="button" class="btn-link sm" data-act="capture">拍三张</button>' : ''}</div>`;
+    h += `<section class="sec" id="rec-photos"><div class="sec-h"><span class="sec-t">拍照分析</span>${analyze ? '<button type="button" class="btn-link sm" data-act="capture">拍照</button>' : ''}</div>`;
     if (pa.length) h += `<ul class="rows pa-rows">${pa.map(e => `<li class="row"><span class="row-main"><span class="meta">${esc(dayLabel(e.date, t))}</span><span class="lede">${esc(e.photoAssess.overall || '')}</span>${e.photoAssess.vs_last ? `<span class="note">和上次比：${esc(e.photoAssess.vs_last)}</span>` : ''}</span>`
         + `<button type="button" class="thumb-b" data-act="photo" data-date="${esc(e.date)}" aria-label="看大图：${esc(dayLabel(e.date, t))}的照片" hidden><img class="pa-thumb" data-pa-date="${esc(e.date)}" alt="${esc(dayLabel(e.date, t))}的正脸照片" hidden></button></li>`).join('')}</ul>`;
     // 分析时关了那一页(可以关):今天的结果已经记上,建议的状态和位置在这里一键填(填过状态的就不再提)
@@ -484,7 +480,7 @@ function photosHtml(app, W, P, analyze) {
     const paSug = paT && !(paT.status || []).length ? suggestText(suggestOf(paT.photoAssess)) : '';
     if (paSug) h += `<div class="rec-parse" id="rec-pa-fill"><span class="sec-t">今天的照片分析建议记上</span><p class="lede">${esc(paSug)}</p><div class="btn-row"><button type="button" class="btn" data-act="pa-fill">填上</button></div></div>`;
     const blocked = !analyze && photoAnalysisOn(app, P) ? analyzeBlocked(app) : '';
-    h += `<p class="note">${analyze ? '正脸、左脸、右脸各一张，顾问逐区看、和上次比。隔两三天拍一次就够；变差那天可以加拍。照片只存在这台设备上。'
+    h += `<p class="note">${analyze ? '正脸、左脸、右脸各一张，想看清的地方再凑近多拍几张，顾问逐区看、和上次比。隔两三天拍一次就够；变差那天可以加拍。照片只存在这台设备上。'
         : blocked ? blocked + '照片只存在这台设备上。'
         : photoAnalysisOn(app, P) ? '照片分析要登录并开通顾问才能用。现在拍的照片只存在这台设备上。' : '照片分析没打开，要本人在设置里打开才会用。现在拍的照片只存在这台设备上。'}</p></section>`;
     return h;

@@ -12,7 +12,7 @@ js/firebase-config.js public Firebase client configuration (not a credential; se
 js/model/*.js         records: profile, products, journal, week (shower interval and shave habit), regimen, photos, world
 js/engine/*.js        pure rules: gate, redline, ladder, rules, schedule, needs, score, assess, regimen
 js/ai/*.js            advisor: HTTP client, context snapshot, applying advisor changes through the gate; push.js = reminders (Web Push)
-js/ui/*.js            one module per screen plus shared sheets; each exports id, title, render(app), mount(root, app)
+js/ui/*.js            one module per screen plus shared sheets and shots.js (taking many photos); each exports id, title, render(app), mount(root, app)
 css/tokens.css        paper-and-ink design tokens, light and dark
 css/base.css          reset, layout, typography, tab bar, toast
 css/components.css    buttons, chips, segmented controls, fields, switches, sheets, folds
@@ -111,12 +111,20 @@ Startup: lock, open envelope, migrate older keys, seed profile, then `'system'` 
 - Same keys, same value shapes, same sync envelope (`sk_sync_v1:<uid>`), same recovery copies (up to four per account on a device) and same Firestore document layout as the previous version. A device running the old version and one running v2 can share an account.
 - The routine fingerprint (`REGIMEN_ENGINE = 'e4'`, `skinSignature`, `shelfSignature`) is unchanged, so the two versions do not keep regenerating each other's routine.
 - New optional fields: journal `skipped` (steps a person marked as not done), `spots` (face-map zones), `photoAssess` (cleaned photo analysis result); tonight-change undo records may carry `noteAdded`. Older readers ignore them.
+- Photos of the same day beyond the first per angle are stored as `front2`, `left2` ... and close-ups as `near`, `near2` ... (`model/photos.js` `add`, which never overwrites). `front` stays the one compared with next time.
 - Photos (IndexedDB, device only) are keyed by the envelope owner (`store.state.owner`), the same owner as the records, not by the currently signed-in Firebase user; photos saved under `local__` before sign-in move to the account when it claims the local records.
 - Engine change on purpose (not in v1): on a shave night the advisor's "add a clay mask" is refused and a mask is dropped from that night's slot, like acid and retinol. It only affects nights where a mask would otherwise be placed next to shaving.
 
 ## Advisor service
 
 `js/ai/client.js` talks to the advisor service with the signed-in user's Firebase ID token. Endpoints used: chat (streaming), quick, plan, review, note, feedback, swap, vision, tonight, assess, shop, memory. `js/ai/context.js` builds the snapshot sent with a request: profile (including `showerEvery`), products, recent logs (with spots and photo results), acid history (this week's acid nights and recent dates), the next seven nights' shower/shave schedule, low and emptied products, and the offline ladder and gate. Fields that only apply to some users are included only when that user has turned them on.
+
+### Many photos at once (2.6.0)
+
+Adding products and the face photo analysis both take up to `MAX_SHOTS` = 10 photos per request (`js/ui/shots.js`; the service has the same limit). iOS hands back one photo per system-camera call, so both screens let her keep shooting ("one more") next to a multi-select from the photo library. Each photo is re-encoded to at most 1280 px and 1,000,000 characters of data URL, so ten photos plus the previous front photo (about 11 MB) fit the service's 16 MB body limit. Photos over the limit or unreadable ones are reported, never dropped silently. Requests get 10 extra seconds per extra photo.
+
+- **Products** (`ui/products.js` `openScan` / `runScan`): `/api/vision {context, images, mode: 'read_label'}` → `{products[{name, role, traits[], photos[1-based], note}], unused[], note}`. One product may have several photos and one request may hold several products; the service merges photos of the same product. Each product is shown and saved only after she confirms it; "save all" writes one routine version, not one per product. A shelf product matched without readable ingredients is left untouched. Unsent and failed photos stay in memory (`scan`), never on disk, until they are recognised, discarded, or the account changes.
+- **Face** (`ui/capture.js`): `/api/assess {context, images, labels[正脸|左脸|右脸|近照], previous?, previous_date?, previous_image?}`. At least one front photo is required. Only the first front photo is compared with the previous one; close-ups do not count as "worse". Unanalysed photos are kept in `DRAFT` (memory) and offered again when the screen is reopened.
 
 The "should I buy something" answer (`/api/shop`, rendered by `ui/products.js`) is a ranking: which category to buy still follows the routine's gaps and the safety gate, but within a category the advisor ranks 3 to 5 models it has checked (UK, online and offline, no budget or brand limit, judged only on how good the product is for this face), first is best, with one `basis` line per item. The request may take a few minutes (up to 14 web searches), so the client allows it 240 seconds.
 
@@ -136,9 +144,9 @@ node t/run.mjs         # everything that runs on this machine, one after another
 node t/v2-boot.mjs        # shell loads, four tabs switch, deep links, lock, dark mode, 0 console errors
 node t/v2-a-tonight.mjs   # tonight: advisor-written plan, cache and gate, offline fallback, minimal mode, safety notices
 node t/v2-a-record.mjs    # record: quick note, skin sheet, face map, advisor feedback, HRT
-node t/v2-a-capture.mjs   # photo analysis: per-account switch, camera fallbacks, retake, confirm before writing
+node t/v2-a-capture.mjs   # photo analysis: per-account switch, camera fallbacks, many photos, failures keep photos, confirm before writing
 node t/v2-b-advisor.mjs   # advisor: chat, revision lines, routine versions, next seven nights (#/advisor/week), guide
-node t/v2-b-products.mjs  # shelf, run out / bought again / running low, add, label reading, "should I buy something"
+node t/v2-b-products.mjs  # shelf, run out / bought again / running low, add, photographing products (many at once), "should I buy something"
 node t/v2-b-settings.mjs  # settings: mode, habits, photo consent, owner options, backup and data notes
 node t/v2-b-oobe.mjs      # new-user setup and the one-time "what changed" note
 node t/v1-parity.mjs      # the previous version and v2 compute the same tonight, schedule, routine and plan on the same data

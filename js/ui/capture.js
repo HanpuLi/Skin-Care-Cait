@@ -1,19 +1,22 @@
-// ══ 拍照全套分析:轮廓框引导、正 / 左 / 右三张、顾问逐区看、和上次比、预填当天记录 ═══════════════════════
-// 流程(一个全屏 sheet):拍前提醒 → 拍三张(相机实时画面 + 脸部轮廓框;打不开相机就用系统相机 / 相册)
-//   → POST /api/assess {context, images[正,左,右], previous?, previous_date?, previous_image?}
+// ══ 拍照全套分析:轮廓框引导、正 / 左 / 右 + 近照随便拍几张、顾问逐区看、和上次比、预填当天记录 ═══════════════════════
+// 流程(一个全屏 sheet):拍前提醒 → 一张接一张拍(相机实时画面 + 脸部轮廓框,也能用系统相机 / 从相册多选;最多 MAX_SHOTS 张,至少一张正脸)
+//   → POST /api/assess {context, images[按拍的顺序], labels[正脸|左脸|右脸|近照], previous?, previous_date?, previous_image?}
 //   → 不能用:说为什么,重拍 / 能用:逐区分档 + 把握度、和上次比、建议的状态和位置 →「确认记上」才写进今天的状态和脸部地图。
 // 【要紧】
 //   · 结构化结果存进当天日志的 photoAssess(随 sk_jrnl1 同步);照片只存本机 IndexedDB(model/photos.js,按账号前缀)。
 //   · 照片分析**不单独触发就医红线**:建议的标签只有她点「确认记上」(或在记皮肤 sheet 里自己点)才写;redline 只数状态标签。
 //   · 按账号开关:profile.photoAnalysis(true 开 / false 关;没设过 = 只有主账号默认开)。Cici 默认关,要她本人在设置里打开。
-//   · 只在她点了之后才调顾问(一次约 $0.10–0.15),不自动拍、不催。
+//   · 只在她点了之后才调顾问(一次约 $0.10–0.20),不自动拍、不催。
+//   · 拍好还没分析成的照片留在 DRAFT 里(只在内存):关掉这一页、断网失败都不丢,再打开接着用;分析成了、存了、换了账号才清。
+//   · 和上次比只用第一张正脸(存成 front);多拍的近照不参与对比(后端提示词里也写明了)。
 import { isOwnerEmail } from '../sync.js';
 import { loadProfile } from '../model/profile.js';
 import { setPhotoAssess, cleanPhotoAssess, tagLabel, TREND_TAGS, TAG_LABEL, SYMPTOM_TAGS, trendOf, cleanSpots, setTrend, toggleSym, setSpots } from '../model/journal.js';
-import { PHOTO_VIEWS } from '../model/photos.js';
+import { PHOTO_VIEWS, ALL_VIEWS, VIEW_NAME } from '../model/photos.js';
 import { mdOf, daysBetween } from '../clock.js';
 import { buildSkincareContext } from '../ai/context.js';
 import { openSheet, closeSheet, toast, esc, ico } from './sheets.js';
+import { MAX_SHOTS, toJpeg, readImage, readShots, addedText, onFiles, newShot, shotsHtml } from './shots.js';
 
 // 档案里的开关字段(设置页写它;这里只读)。语义和 ui/settings.js 的 photoAnalysisOn(profile, owner) 一样(整合时两处并进 model/profile.js)
 export const PHOTO_FIELD = 'photoAnalysis';
@@ -25,7 +28,7 @@ export function photoAnalysisOn(app, profile) {
     const u = app.sync && app.sync.state && app.sync.state.user;
     return !!(u && isOwnerEmail(u.email));
 }
-// 能走「拍照分析」:开了照片分析、顾问开通了、而且现在连得上、今天还有次数(连不上 / 额度用完时别让她拍完三张才报错)
+// 能走「拍照分析」:开了照片分析、顾问开通了、而且现在连得上、今天还有次数(连不上 / 额度用完时别让她拍完才报错)
 export function canAnalyze(app, profile) { return photoAnalysisOn(app, profile) && !!app.ai && app.ai.access() === 'on' && !analyzeBlocked(app); }
 // 开通了但这会儿用不了:返回一句为什么(按钮换成「加一张照片」时配这句);能用 → ''
 export function analyzeBlocked(app) {
@@ -37,32 +40,13 @@ export function analyzeBlocked(app) {
     return '';
 }
 
-const VIEW_NAME = { front: '正脸', left: '左脸', right: '右脸' };
 const VIEW_GUIDE = {
     front: '正脸：脸放进框里，平视镜头，头发别挡住额头。',
     left: '左脸：头往右转一点，让左脸对着镜头，耳朵前面也拍进来。',
-    right: '右脸：头往左转一点，让右脸对着镜头，耳朵前面也拍进来。'
+    right: '右脸：头往左转一点，让右脸对着镜头，耳朵前面也拍进来。',
+    near: '近照：想看清的地方凑近拍，比如下巴、额头。可以一直拍，不拍也行。'
 };
 const TIPS = ['洗完脸擦干，先别涂任何东西', '每次同一个位置、同样的光（白天靠窗，或者同一盏灯）', '关掉闪光灯', '别开人像模式、美颜或滤镜'];
-const MAX_SIDE = 1280;
-
-// ── 图片:读文件 / 截视频帧 → 压到长边 1280 的 JPEG dataURL ──
-function toJpeg(src, w, h) {
-    const k = Math.min(1, MAX_SIDE / Math.max(w, h));
-    const c = document.createElement('canvas');
-    c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(h * k));
-    c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
-    return c.toDataURL('image/jpeg', 0.85);
-}
-export function readImage(file) {
-    return new Promise(res => {
-        if (!file) return res(null);
-        const rd = new FileReader();
-        rd.onload = () => { const img = new Image(); img.onload = () => res(toJpeg(img, img.naturalWidth || img.width, img.naturalHeight || img.height)); img.onerror = () => res(null); img.src = rd.result; };
-        rd.onerror = () => res(null);
-        rd.readAsDataURL(file);
-    });
-}
 // 不分析、只存一张(照片分析没开 / 顾问用不了时的「拍一张」):旧版同一种 key(uid__日期)
 export async function addSimplePhoto(app, date, file) {
     const url = await readImage(file);
@@ -117,13 +101,21 @@ async function previousFor(app, W, date, noImage) {
 }
 const PHOTO_FAIL = '照片没存上：这台设备的本机照片存储用不了（无痕模式或空间满了）';
 
+// 拍好还没分析成的照片。busy = 正在分析(这时不能再开一份,免得同一批发两次)
+let DRAFT = null;
+export function resetCapture() { DRAFT = null; }
+
 // ══ 全屏 sheet ═══════════════════════════════════════════════════════════════════════
 // opts = {date, onChange()(写了记录之后), onSaved()(她点了「确认记上」之后:要顾问反馈), onEdit(hint)(「改一下」:交给记皮肤的 sheet,带上建议做标记)}
 export function openCapture(app, opts) {
     opts = opts || {};
     const date = opts.date || app.today();
-    const s = { step: 'intro', views: {}, cur: 'front', live: false, camErr: '', stream: null, result: null, err: '', saved: false, prevImg: false, noPrevImg: false, prevChecked: false };
     const W0 = app.world(), owner = (app.store.state && app.store.state.owner) || '';
+    if (!DRAFT || DRAFT.owner !== owner || DRAFT.date !== date) DRAFT = { owner, date, shots: [], busy: false };
+    const draft = DRAFT, shots = draft.shots;   // shots = [{id, view, url}],按拍的顺序;界面上的「第几张」和发给顾问的编号是同一个
+    if (draft.busy) { toast('顾问还在看刚才那几张，看完再拍。'); return null; }
+    // cur = 接下来拍哪个角度;sel = 正在看哪一张(看的时候上面四个角度改的是这一张)
+    const s = { step: 'intro', cur: 'front', sel: 0, msg: '', reading: false, live: false, camErr: '', stream: null, result: null, err: '', saved: false, prevImg: false, noPrevImg: false, prevChecked: false };
     const last = (W0.journal || []).filter(e => e && e.date < date && e.photoAssess && e.photoAssess.usable !== false).sort((a, b) => b.date.localeCompare(a.date))[0];
     // 本机有上次的正脸照片的话,会一起发过去对比:先查出来,intro 里说清楚(并给「这次不带」)。
     //   查完之前不下「不带照片」的结论、「开始拍」先不给点;发不发以这里查到、告诉过她的为准(analyze 不再自己另查一次)
@@ -141,40 +133,48 @@ export function openCapture(app, opts) {
                 new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 8000))]);
             if (!ov.isConnected || s.step !== 'shoot') { st.getTracks().forEach(tr => tr.stop()); return; }
             s.stream = st; s.live = true; s.camErr = '';
-        } catch (e) { s.live = false; s.camErr = '相机没打开（没给权限，或这台设备不支持）。用下面的按钮拍或从相册选。'; }
+        } catch (e) { s.live = false; s.camErr = '相机没打开（没给权限，或这台设备不支持）。用下面的按钮拍，或从相册选。'; }
         paint();
     }
     const close = () => { stopCam(); closeSheet('capture-sheet'); };
-    const nextView = () => PHOTO_VIEWS.find(v => !s.views[v]) || s.cur;
-    const shotN = () => PHOTO_VIEWS.filter(v => s.views[v]).length;
+    const countOf = v => shots.filter(x => x.view === v).length;
+    const nextView = () => PHOTO_VIEWS.find(v => !countOf(v)) || 'near';
+    s.cur = nextView();
 
+    function shootHtml() {
+        const n = shots.length, full = n >= MAX_SHOTS, i = shots.findIndex(x => x.id === s.sel), sel = shots[i] || null, on = sel ? sel.view : s.cur;
+        const front = countOf('front') > 0;
+        return `<div class="cap-views" role="group" aria-label="${sel ? '这张是哪个角度' : '接下来拍哪个角度'}">${ALL_VIEWS.map(v => { const k = countOf(v); return `<button type="button" class="cap-view${v === on ? ' cur' : ''}" data-cap="view" data-v="${v}" aria-pressed="${v === on}" id="cap-v-${v}">
+                <span class="lede">${VIEW_NAME[v]}</span><span class="meta">${k > 1 ? k + ' 张' : k ? '拍好了' : v === 'near' ? '可选' : '没拍'}</span></button>`; }).join('')}</div>
+            <p class="lede cap-guide" id="cap-guide">${sel ? `第 ${i + 1} 张，标的是${VIEW_NAME[sel.view]}。标错了，点上面改。` : full ? `满 ${MAX_SHOTS} 张了，可以分析了。想换哪张，先删掉它。` : esc(VIEW_GUIDE[s.cur])}</p>
+            <div class="cap-frame${s.live && !sel ? ' live' : ''}">
+                ${sel ? `<img class="cap-img" src="${sel.url}" alt="第 ${i + 1} 张，${VIEW_NAME[sel.view]}">` : s.live ? '<video class="cap-video" id="cap-video" playsinline muted autoplay></video>' : `<p class="note cap-ph">${esc(s.camErr || '')}</p>`}
+                ${!sel && s.cur !== 'near' ? '<svg class="cap-oval" viewBox="0 0 300 400" aria-hidden="true"><ellipse class="under" cx="150" cy="196" rx="102" ry="142"/><ellipse cx="150" cy="196" rx="102" ry="142"/></svg>' : ''}</div>
+            ${sel ? '<div class="cap-acts two"><button type="button" class="btn" data-cap="unsel">接着拍</button><button type="button" class="btn" data-cap="del">删掉这张</button></div>'
+                : s.live ? `<div class="cap-acts"><button type="button" class="btn" data-cap="snap" id="cap-snap"${full ? ' disabled' : ''}>${ico('camera')}拍这张</button></div>` : ''}
+            ${n ? shotsHtml(shots, { pick: true, sel: s.sel, name: x => VIEW_NAME[x.view] }) : ''}
+            ${s.reading || s.msg ? `<p class="note ink cap-msg" id="cap-msg" role="status">${esc(s.reading ? '在读照片…' : s.msg)}</p>` : ''}
+            <p class="meta cap-count">已拍 ${n} / ${MAX_SHOTS}${front ? '' : ' · 至少要一张正脸'}</p>
+            <div class="cap-acts two"><label class="btn file-btn">${s.live ? '用系统相机' : ico('camera') + '拍照'}<input type="file" accept="image/*" capture="user" id="cap-file" aria-label="${VIEW_NAME[s.cur]}：用系统相机拍"${full ? ' disabled' : ''}></label>
+                <label class="btn file-btn">从相册选<input type="file" accept="image/*" multiple id="cap-lib" aria-label="从相册选，可以多选"${full ? ' disabled' : ''}></label></div>
+            <div class="cap-acts"><button type="button" class="btn btn-primary btn-block" data-cap="go" id="cap-go"${front && !s.reading ? '' : ' disabled'}>${PHOTO_VIEWS.every(countOf) ? '开始分析' : '先分析这几张'}</button></div>`;
+    }
     function body() {
         if (s.step === 'intro') {
-            return `<p class="lede">正脸、左脸、右脸各一张，顾问逐区看、和上次比。</p>
+            return `<p class="lede">正脸、左脸、右脸各一张；想看清的地方再凑近多拍几张，一次最多 ${MAX_SHOTS} 张。顾问逐区看、和上次比。</p>
                 <div class="sk-sec"><div class="sec-t">拍之前</div><ul class="list cap-tips">${TIPS.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>
                 <p class="note">${last ? '上次拍是 ' + esc(mdOf(last.date)) + '（' + daysBetween(last.date, date) + ' 天前），这次会一起比' + (!s.prevChecked ? '：在查这台设备上有没有上次的照片…' : s.prevImg && !s.noPrevImg ? '：会把 ' + esc(mdOf(last.date)) + ' 那张正脸一起发过去。' : '：只带上次的分析结果，不带照片。') : '这是第一次，之后每次都会和上一次比。'}</p>
                 ${last && s.prevImg ? `<button type="button" class="chip" data-cap="noprev" aria-pressed="${s.noPrevImg}" id="cap-noprev">${s.noPrevImg ? ico('check', 'sm') : ''}这次不带上次的照片</button>` : ''}
                 <p class="note">照片存在这台设备上，分析时发给顾问看；只有分析结果记进今天。隔两三天拍一次就够，变差那天可以加拍。</p>
-                <div class="cap-acts"><button type="button" class="btn btn-primary btn-block" data-cap="start"${s.prevChecked ? '' : ' disabled'}>开始拍</button></div>`;
+                ${shots.length ? `<p class="note ink" id="cap-draft">刚才拍的 ${shots.length} 张还没分析，都还在。</p>` : ''}
+                <div class="cap-acts"><button type="button" class="btn btn-primary btn-block" data-cap="start"${s.prevChecked ? '' : ' disabled'}>${shots.length ? '接着拍' : '开始拍'}</button></div>`;
         }
-        if (s.step === 'shoot') {
-            const cur = s.cur, taken = s.views[cur];
-            return `<div class="cap-views" role="group" aria-label="三张照片">${PHOTO_VIEWS.map(v => `<button type="button" class="cap-view${v === cur ? ' cur' : ''}" data-cap="view" data-v="${v}" aria-pressed="${v === cur}" id="cap-v-${v}">
-                    <span class="lede">${VIEW_NAME[v]}</span><span class="meta">${s.views[v] ? '拍好了' : '没拍'}</span></button>`).join('')}</div>
-                <p class="lede cap-guide" id="cap-guide">${esc(VIEW_GUIDE[cur])}</p>
-                <div class="cap-frame${s.live && !taken ? ' live' : ''}">
-                    ${taken ? `<img class="cap-img" src="${taken}" alt="${VIEW_NAME[cur]}的照片">` : s.live ? '<video class="cap-video" id="cap-video" playsinline muted autoplay></video>' : `<p class="note cap-ph">${esc(s.camErr || '')}</p>`}
-                    <svg class="cap-oval" viewBox="0 0 300 400" aria-hidden="true"><ellipse class="under" cx="150" cy="196" rx="102" ry="142"/><ellipse cx="150" cy="196" rx="102" ry="142"/></svg></div>
-                <div class="cap-acts">${taken ? `<button type="button" class="btn" data-cap="redo">重拍这张</button>` : s.live ? `<button type="button" class="btn" data-cap="snap" id="cap-snap">${ico('camera')}拍这张</button>` : ''}
-                    <label class="btn file-btn">${s.live ? '用系统相机或相册' : '拍照或从相册选'}<input type="file" accept="image/*" capture="user" id="cap-file" aria-label="${VIEW_NAME[cur]}：拍照或从相册选"></label></div>
-                <p class="meta cap-count">已拍 ${shotN()} / 3${s.views.front ? '' : ' · 至少要一张正脸'}</p>
-                <div class="cap-acts"><button type="button" class="btn btn-primary btn-block" data-cap="go" id="cap-go"${s.views.front ? '' : ' disabled'}>${shotN() < 3 ? '先分析这几张' : '开始分析'}</button></div>`;
-        }
+        if (s.step === 'shoot') return shootHtml();
         // 看的时候可以关:结果照样记进当天(analyze 里 ov 不在了就只弹一句);要不要预填状态和位置,到「记录」里那天点「加状态和位置」
-        if (s.step === 'busy') return `<p class="lede" role="status">顾问在看照片，大约半分钟。</p><p class="note">可以先关掉这一页做别的。看完会记在今天，要不要把建议的状态和位置填上，到「记录」里再定。</p>`;
+        if (s.step === 'busy') return `<p class="lede" role="status">顾问在看这 ${shots.length} 张照片，大约半分钟。</p><p class="note">可以先关掉这一页做别的。看完会记在今天，要不要把建议的状态和位置填上，到「记录」里再定。</p>`;
         if (s.step === 'error') {
-            return `<p class="lede">这次没分析成。</p><p class="note">${esc(s.err)}</p>
-                <div class="cap-acts"><button type="button" class="btn btn-primary btn-block" data-cap="go">再试一次</button><button type="button" class="btn btn-block" data-cap="keep">先不分析，只存照片</button></div>`;
+            return `<p class="lede">这次没分析成。</p><p class="note">${esc(s.err)}</p><p class="note">${shots.length} 张照片都还在。</p>
+                <div class="cap-acts"><button type="button" class="btn btn-primary btn-block" data-cap="go">再试一次</button><button type="button" class="btn btn-block" data-cap="back">回去看照片</button><button type="button" class="btn btn-block" data-cap="keep">先不分析，只存照片</button></div>`;
         }
         if (s.step === 'retake') {
             const d = s.result || {}, why = Array.isArray(d.retake) ? d.retake.join('；') : String(d.retake || d.note || '');
@@ -199,54 +199,84 @@ export function openCapture(app, opts) {
     }
     function paint() {
         const box = ov.querySelector('#cap-body'); if (!box) return;
-        const fid = document.activeElement && document.activeElement.id;
+        const fid = document.activeElement && document.activeElement.id, old = box.querySelector('#cap-video');
         box.innerHTML = body();
-        const v = box.querySelector('#cap-video');
-        if (v && s.stream) { v.srcObject = s.stream; const p = v.play && v.play(); if (p && p.catch) p.catch(() => { }); }
+        let v = box.querySelector('#cap-video');
+        if (v && old && old.srcObject && old.srcObject === s.stream) { v.replaceWith(old); v = old; const p = v.play && v.play(); if (p && p.catch) p.catch(() => { }); }   // 接着用同一个画面:换新的会黑一下,连着拍时点快了就拍不下来
+        else if (v && s.stream) { v.srcObject = s.stream; const p = v.play && v.play(); if (p && p.catch) p.catch(() => { }); }
+        onFiles(box.querySelector('#cap-file'), pick); onFiles(box.querySelector('#cap-lib'), pick);
         if (fid) { const el = document.getElementById(fid); if (el) try { el.focus({ preventScroll: true }); } catch (e) { } }
     }
-    function took(url) {
-        if (!url) { toast('这张照片读不出来，换一张试试'); return; }
-        s.views[s.cur] = url;
-        s.cur = nextView();
-        paint();
+    // 收下一张:标成现在这个角度。这个角度头一次拍 → 跳到下一个没拍的(都有了就是近照);她特意回来补拍、或在拍近照 → 停在这个角度接着拍
+    function take(url) {
+        const first = s.cur !== 'near' && !countOf(s.cur);
+        shots.push(newShot(url, s.cur));
+        if (first) s.cur = nextView();
     }
     function snap() {
         const v = ov.querySelector('#cap-video');
         if (!v || !v.videoWidth) { toast('相机还没准备好，等一下再拍'); return; }
-        took(toJpeg(v, v.videoWidth, v.videoHeight));   // 存原图方向(不镜像):左右要按她自己的左右
+        if (shots.length >= MAX_SHOTS) return;
+        const url = toJpeg(v, v.videoWidth, v.videoHeight);   // 存原图方向(不镜像):左右要按她自己的左右
+        if (!url) { toast('这张没拍下来，再拍一次'); return; }
+        s.msg = ''; take(url); paint();
+    }
+    // 系统相机(一次一张)/ 相册(可以多选)。选的几张按 正脸 → 左脸 → 右脸 → 近照 往下标,标错了点缩略图改
+    async function pick(files) {
+        s.sel = 0; s.msg = ''; s.reading = true; paint();
+        const r = await readShots(files, MAX_SHOTS - shots.length);
+        const room = MAX_SHOTS - shots.length;   // 读的这会儿她可能又拍了几张
+        r.over += Math.max(0, r.urls.length - room);
+        r.urls.slice(0, room).forEach(take);
+        s.reading = false; s.msg = addedText(r); paint();
+    }
+    function drop(id) {
+        const i = shots.findIndex(x => x.id === id); if (i < 0) return;
+        const v = shots[i].view;
+        shots.splice(i, 1);
+        if (s.sel === id) s.sel = 0;
+        s.msg = '';
+        s.cur = v !== 'near' && !countOf(v) ? v : s.cur;   // 删掉的是这个角度唯一一张:接下来就补拍它
+        paint();
     }
     const sameOwner = () => ((app.store.state && app.store.state.owner) || '') === owner;
-    async function saveViews(views) {
-        let bad = 0;
-        for (const v of views) { let ok = false; try { ok = await app.photos.save(date, s.views[v], v); } catch (e) { ok = false; } if (!ok) bad++; }
+    // 每个角度的第一张存成 front / left / right(下次拿 front 来比),其余往后排,一张都不丢
+    async function saveShots() {
+        let bad = 0; const seen = {};
+        for (const x of shots) {
+            const main = x.view !== 'near' && !seen[x.view]; seen[x.view] = true;
+            let ok = false; try { ok = await (main ? app.photos.save(date, x.url, x.view) : app.photos.add(date, x.url, x.view)); } catch (e) { ok = false; }
+            if (!ok) bad++;
+        }
         return bad;
     }
+    const clearDraft = () => { if (DRAFT === draft) DRAFT = null; };
     async function analyze() {
-        if (!s.views.front) return;
-        stopCam(); s.step = 'busy'; s.err = ''; paint();
-        const W = app.world();
-        const u = app.sync && app.sync.state && app.sync.state.user;
-        const ctx = buildSkincareContext(W, { name: u && u.displayName ? String(u.displayName).split(' ')[0] : '', shown: app.shownTonight ? app.shownTonight(W) : null });
-        const views = PHOTO_VIEWS.filter(v => s.views[v]);
-        const images = views.map(v => s.views[v]);
-        // 只发她被告知会发的:开头说了「不带照片」(或没查到 / 还没查完),这里就不带
-        const extra = await previousFor(app, W, date, s.noPrevImg || !s.prevImg);
-        if (views.length < 3) extra.note = '这次的照片依次是：' + views.map(v => VIEW_NAME[v]).join('、');
+        if (!countOf('front') || s.reading || draft.busy) return;
+        stopCam(); s.step = 'busy'; s.err = ''; draft.busy = true; paint();
         let d;
-        try { const r = await app.ai.api.assess(ctx, images, extra); d = (r && r.data) || {}; }
-        catch (e) {
+        try {
+            const W = app.world(), u = app.sync && app.sync.state && app.sync.state.user;
+            const ctx = buildSkincareContext(W, { name: u && u.displayName ? String(u.displayName).split(' ')[0] : '', shown: app.shownTonight ? app.shownTonight(W) : null });
+            // 只发她被告知会发的:开头说了「不带照片」(或没查到 / 还没查完),这里就不带
+            const extra = await previousFor(app, W, date, s.noPrevImg || !s.prevImg);
+            extra.labels = shots.map(x => VIEW_NAME[x.view]);
+            const r = await app.ai.api.assess(ctx, shots.map(x => x.url), extra); d = (r && r.data) || {};
+        } catch (e) {
+            draft.busy = false;
             if (!sameOwner()) { close(); return; }
-            s.err = (e.code === 0 && !e.aborted ? (e.message || '顾问暂时连不上。') + '照片可以先存着，连上再分析。' : e.message) || '顾问出错了'; s.step = 'error';
-            if (ov.isConnected) paint(); else toast('这次没分析成：' + s.err);
+            s.err = (e.code === 0 && !e.aborted ? (e.message || '顾问暂时连不上。') + '连上再试。' : e.message) || '顾问出错了'; s.step = 'error';
+            if (ov.isConnected) paint(); else toast('这次没分析成：' + s.err.replace(/。?$/, '。') + '照片都还在，再打开接着用。', 5000);
             return;
         }
+        draft.busy = false;
         if (!sameOwner()) { close(); return; }   // 等结果的时候换了账号:这是上一个人的照片和结果,不写进这个人的记录
         s.result = d;
-        if (d.usable === false) { s.step = 'retake'; if (ov.isConnected) paint(); else toast('这几张不太能用，下次重拍一下'); return; }
+        if (d.usable === false) { shots.length = 0; s.step = 'retake'; if (ov.isConnected) paint(); else toast('这几张不太能用，下次重拍一下'); return; }
         // 能用:结构化结果进当天日志(同步);照片进本机
         setPhotoAssess(app.store, date, d, new Date(app.store.now()).toISOString());
-        const bad = await saveViews(views);
+        const bad = await saveShots();
+        clearDraft();
         s.step = 'result';
         app.renderAll();
         if (opts.onChange) opts.onChange();
@@ -254,21 +284,31 @@ export function openCapture(app, opts) {
         if (bad) toast(PHOTO_FAIL + '，分析结果已经记上。', 4500);
     }
     async function keepOnly() {
-        const bad = await saveViews(PHOTO_VIEWS.filter(v => s.views[v]));
+        const bad = await saveShots();
+        clearDraft();
         toast(bad ? PHOTO_FAIL + '。' : '照片存好了，只在这台设备上', bad ? 4500 : 3000); close();
         if (opts.onChange) opts.onChange();
     }
-    const ov = openSheet({ id: 'capture-sheet', title: '拍照分析', full: true, html: '<div id="cap-body" class="cap"></div>', onClose: stopCam });
+    const ov = openSheet({ id: 'capture-sheet', title: '拍照分析', full: true, html: '<div id="cap-body" class="cap"></div>',
+        onClose: () => { stopCam(); if (shots.length && (s.step === 'shoot' || s.step === 'error')) toast('拍好的 ' + shots.length + ' 张先留着，再打开接着用。'); } });
     ov.addEventListener('click', e => {
-        const b = e.target && e.target.closest && e.target.closest('[data-cap]');
+        const el = e.target && e.target.closest ? e.target : null; if (!el) return;
+        const x = el.closest('[data-shot-x]'); if (x) { drop(+x.dataset.shotX); return; }
+        const th = el.closest('[data-shot]'); if (th) { const id = +th.dataset.shot; s.sel = s.sel === id ? 0 : id; paint(); return; }
+        const b = el.closest('[data-cap]');
         if (!b || b.disabled) return;
         const a = b.dataset.cap;
-        if (a === 'start') { s.step = 'shoot'; paint(); startCam(); }
-        else if (a === 'view') { s.cur = b.dataset.v; paint(); }
+        if (a === 'start' || a === 'back') { s.step = 'shoot'; paint(); startCam(); }
+        else if (a === 'view') {
+            const sel = shots.find(y => y.id === s.sel);
+            if (sel) { sel.view = b.dataset.v; s.cur = nextView(); } else s.cur = b.dataset.v;
+            paint();
+        }
         else if (a === 'snap') snap();
-        else if (a === 'redo') { delete s.views[s.cur]; paint(); }
+        else if (a === 'unsel') { s.sel = 0; paint(); }
+        else if (a === 'del') drop(s.sel);
         else if (a === 'go') analyze();
-        else if (a === 'retake') { s.views = {}; s.cur = 'front'; s.result = null; s.step = 'shoot'; paint(); startCam(); }
+        else if (a === 'retake') { s.cur = 'front'; s.sel = 0; s.msg = ''; s.result = null; s.step = 'shoot'; paint(); startCam(); }
         else if (a === 'keep') keepOnly();
         else if (a === 'noprev') { s.noPrevImg = !s.noPrevImg; paint(); }
         else if (a === 'fill-ok') {
@@ -282,12 +322,6 @@ export function openCapture(app, opts) {
             stopCam();
             if (opts.onEdit) opts.onEdit(sug); else close();
         } else if (a === 'close') close();
-    });
-    ov.addEventListener('change', e => {
-        if (e.target && e.target.id === 'cap-file') {
-            const f = e.target.files && e.target.files[0]; e.target.value = '';
-            if (f) readImage(f).then(took);
-        }
     });
     paint();
     return ov;

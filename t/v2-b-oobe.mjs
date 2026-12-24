@@ -3,7 +3,8 @@
 //   第一晚不上任何活性;登录了的新账号跳过欢迎页、邀请制先给邀请码;引导期间不自动判断「要不要买」;
 //   老账号不进引导;改版说明 v2 第一次打开弹一次、按账号记已读、新用户不弹;引导中途登录发现是老账号 → 引导收起。
 //   跑:node t/v2-b-oobe.mjs [块名关键词]
-import { run, tab, click, log, sleep, DATA, text, has, design } from './v2-b-lib.mjs';
+import path from 'node:path';
+import { run, tab, click, log, sleep, DATA, text, has, design, setFile, ROOT } from './v2-b-lib.mjs';
 
 const step = p => p.eval(`const o=document.querySelector('#oobe .ob');return o?o.dataset.step:''`);
 const ob = (p, a) => p.eval(`const b=document.querySelector('#oobe [data-ob="${a}"]');if(!b)return false;b.click();return true`).then(async r => { await sleep(250); return r; });
@@ -61,7 +62,7 @@ await run('v2-b-oobe', [
         await ob(p, 'redeem'); await sleep(300);
         S.ok(await step(p) === 'mode', '邀请码对了:开通,下一屏');
         await ob(p, 'mode-full');
-        S.ok(await step(p) === 'shelf' && await has(p, '#ob-photo'), '开通了:「家里有什么」那屏能拍成分表');
+        S.ok(await step(p) === 'shelf' && await has(p, '#ob-photo'), '开通了:「家里有什么」那屏能拍产品');
         await addProduct(p, 'cleanse', '测试洁面');
         await addProduct(p, 'moist', '测试保湿');
         await sleep(600);
@@ -74,6 +75,28 @@ await run('v2-b-oobe', [
         await sleep(800);
         const r = await p.eval(`const h=${DATA}.sk_regimen1;return {last:h[h.length-1],plan:(__AIF.log||[]).filter(x=>x.p==='/api/plan').length,shop:(__AIF.log||[]).filter(x=>x.p==='/api/shop').length}`);
         S.ok(r.plan === 1 && r.last.source === 'ai' && r.shop === 0, '做完:顾问出第一版方案(能撤销);第一版方案也不自动判断要不要买', { plan: r.plan, src: r.last.source, shop: r.shop });
+        S.ok(!p.errors.length, '0 console error', p.errors);
+    }],
+    ['新用户 · 「家里有什么」拍几件:出错照片还在;结果摆在弹层里,入库了引导里的清单跟着多', async ({ S, open }) => {
+        const p = await open({ keepSheets: true, mode: 'on', login: true, snapshot: 'none' });
+        await p.waitFor(`!!document.getElementById('oobe')`, 5000);
+        for (let i = 0; i < 4 && ['welcome', 'invite'].indexOf(await step(p)) >= 0; i++) await ob(p, 'skip');
+        if (await step(p) === 'mode') await ob(p, 'mode-full');
+        S.ok(await step(p) === 'shelf' && /几件一起拍/.test(await text(p, '#oobe')), '到「家里有什么」:说能几件一起拍', await step(p));
+        await p.eval(`__AIF.visionErr='顾问这会儿忙。';return 1`);
+        await ob(p, 'scan');
+        await setFile(p, '#scan-lib', ['icon-192.png', 'icon-512.png'].map(f => path.join(ROOT, f)));
+        await p.waitFor(`document.querySelectorAll('#scan-dyn .shot').length===2 && !document.getElementById('scan-go').disabled`, 4000);
+        await click(p, '#scan-go', 300);
+        await p.waitFor(`/没认成/.test((document.getElementById('scan-res-box')||{}).innerText||'')`, 5000);
+        S.ok(/顾问这会儿忙/.test(await text(p, '#scan-res-box')) && /2 张照片都还在/.test(await text(p, '#scan-res-box')), '出错:弹层里说为什么,2 张都还在', await text(p, '#scan-res-box'));
+        await p.eval(`delete __AIF.visionErr;__AIF.vision={products:[{name:'测试洁面',role:'洁面',traits:['gentle-clean'],photos:[1],note:''},{name:'测试保湿',role:'保湿',traits:['light'],photos:[2],note:''}],unused:[],note:''};return 1`);
+        await click(p, '#scan-res-box [data-lbl=retry]', 300);
+        await p.waitFor(`document.querySelectorAll('#scan-res-box .pr-lbl').length===2`, 5000);
+        await click(p, '#scan-res-box [data-lbl=all]', 300);
+        S.ok(/加好了 2 件/.test(await text(p, '#oobe')) && /加进货架了/.test(await text(p, '#scan-res-box')), '「都入库」:引导里写「加好了 2 件」,弹层里能撤销', await text(p, '#oobe'));
+        await click(p, '#scan-res-box [data-lbl=close]', 200);
+        S.ok(!(await has(p, '#scan-res')) && await step(p) === 'shelf', '「收起」:回到引导这一步');
         S.ok(!p.errors.length, '0 console error', p.errors);
     }],
     ['新用户 · 登录了、没看过「顾问会看到什么」:点「知道了」出第一版方案,也不自动判断要不要买', async ({ S, open }) => {

@@ -6,8 +6,17 @@
 .pr-top{margin-top:var(--sp-3);column-gap:var(--sp-4)}
 .pr-h{font:18px/var(--lh-item) var(--serif);color:var(--ink)}
 
-/* ── 读完的成分表 ── */
+/* ── 拍产品认出来的几件:一件一段,段与段之间一条细线 ── */
 .pr-label{margin-top:var(--sp-4);border-top:1px solid var(--line);padding-top:var(--sp-3)}
+.pr-lbl+.pr-lbl{margin-top:var(--sp-4);border-top:1px solid var(--line);padding-top:var(--sp-3)}
+.pr-lbl .acts{margin-top:var(--sp-3)}
+.pr-lbl .shots{margin-top:var(--sp-2)}
+.pr-lbl-note{margin-top:var(--sp-3);color:var(--ink)}
+.pr-lbl.done{display:flex;justify-content:space-between;align-items:center;gap:var(--sp-3)}
+.pr-lbl.done+.pr-lbl.done{margin-top:0;border-top:0;padding-top:0}
+.pr-label .note.ink,#scan-dyn .note.ink{color:var(--ink)}
+#scan-dyn #scan-msg,#scan-count{margin-top:var(--sp-2)}
+#scan-res-box .pr-label{margin-top:0;border-top:0;padding-top:0}
 .pr-label .sec-t.rev{color:var(--rev)}
 .pr-label-name{margin-top:var(--sp-1);font:22px/var(--lh-head) var(--serif);color:var(--ink-strong);overflow-wrap:anywhere}
 .pr-kv{display:grid;grid-template-columns:4em minmax(0,1fr);margin:var(--sp-2) 0 0}
@@ -15,7 +24,6 @@
 .pr-kv dt{font:14px/26px var(--serif);color:var(--muted)}
 .pr-kv dd{font:16px/var(--lh-body) var(--serif);color:var(--ink);padding-left:var(--sp-3)}
 .pr-label .acts{margin-top:var(--sp-3)}
-.pr-label.done{display:flex;justify-content:space-between;align-items:center;gap:var(--sp-3);padding-top:var(--sp-2)}
 
 /* ── 要不要买新的 ── */
 #pr-shop-meta{margin-top:var(--sp-1)}

@@ -1,11 +1,13 @@
 // B 路 · 产品页(无头 Chrome,假顾问后端,不花钱):
 //   货架按角色排、状态点(只用 ok / caution / 空心)、开封几周、保质期;猛酸「先不排」、被安全闸拦着的写明为什么;
 //   用完了 / 买回来了 / 快用完了走 ai/apply.js 的 local* 入口(空瓶记录、方案重出一版、触发「要不要买」);不要了 / 恢复;
-//   添加:先选「这是什么」(不默认成保湿)/ 拍成分表 → /api/vision read_label → 摆出来让她确认 → 入库 → 能撤销;
+//   添加:先选「这是什么」(不默认成保湿)/ 拍产品(一张接一张、相册多选,最多 10 张;删一张、超上限、读不出来、断网失败照片都在)
+//     → /api/vision 一次发完 → 认出几件给几件、同一件合成一件 → 每件她确认才入库 → 能撤销;
 //   要不要买新的:第一次打开不调、点了才判断、按紧急程度分组、链接只认 https、这些不用买;本机操作后防抖判断一次、签名没变不重调、
 //   同步来的只标「可能过时」;出错 / 没开通退回离线清单;结果按账号存本机(sk_ai_shop1,不进云)。
 //   跑:node t/v2-b-products.mjs [块名关键词]
-import { run, tab, click, log, sleep, DATA, ENV, text, has, design, setFile, tinyPng } from './v2-b-lib.mjs';
+import path from 'node:path';
+import { run, tab, click, log, sleep, DATA, ENV, text, has, design, setFile, ROOT } from './v2-b-lib.mjs';
 
 const rows = p => p.eval(`return [...document.querySelectorAll('#pr-shelf .prod')].map(b=>({id:b.dataset.id,role:b.querySelector('.prod-role').textContent,name:b.querySelector('.prod-name').textContent,
     dot:(b.querySelector('.dot').className.split(' ')[1]||''),state:b.querySelector('.prod-state').textContent,meta:b.querySelector('.meta').textContent}))`);
@@ -17,6 +19,14 @@ const hashOf = p => p.eval(`return location.hash`);
 const back = async p => { await p.eval(`const b=document.querySelector('#products [data-back]');if(b)b.click();return 1`); await sleep(350); };
 // 在某件产品的详情页点一个按钮,再回产品首页(点当前 tab = 回首页)
 const itemDo = async (p, id, label, ms = 120) => { await tab(p, 'products', 150); await click(p, `#pr-shelf .prod[data-id=${id}]`, 150); await itemBtn(p, label); await sleep(ms); await tab(p, 'products', 150); };
+// 拍产品:三张能认出不同的图 + 一个不是图的文件;scan = 打开弹层、从相册选这几张、点「认这 n 张」
+const PICS = ['icon-192.png', 'icon-512.png', 'icon-180.png'].map(f => path.join(ROOT, f)), BAD = path.join(ROOT, 'package.json');
+const scan = async (p, files) => { await click(p, '#pr-scan', 200); const n = await p.eval(`return document.querySelectorAll('#scan-dyn .shot').length`); await setFile(p, '#scan-lib', files);
+    await p.waitFor(`document.querySelectorAll('#scan-dyn .shot').length===${n + files.length} && !document.getElementById('scan-go').disabled`, 6000); await click(p, '#scan-go', 100); };
+const scanView = p => p.eval(`const q=s=>document.querySelector(s),im=[...document.querySelectorAll('#scan-dyn .shot img')];return {n:im.length,lens:im.map(x=>x.src.length),nos:[...document.querySelectorAll('#scan-dyn .shot .meta')].map(x=>x.textContent),
+    cam:(q('#scan-cam-t')||{}).textContent||'',go:(q('#scan-go')||{}).textContent||'',count:(q('#scan-count')||{}).textContent||'',msg:(q('#scan-msg')||{}).textContent||'',camOff:q('#scan-cam').disabled,libOff:q('#scan-lib').disabled}`);
+const labelView = p => p.eval(`const b=document.getElementById('pr-label-box');return {t:b.innerText,unused:b.querySelectorAll('.pr-label>.shots .shot').length,items:[...b.querySelectorAll('.pr-lbl')].map(x=>({t:x.innerText,pics:x.querySelectorAll('.shot').length,
+    ok:!!x.querySelector('[data-lbl=ok]'),undo:!!x.querySelector('[data-lbl=undo]')}))}`);
 const goShop = async p => { await click(p, '#pr-go-shop', 300); };   // 首页「要不要买」那一行 → #/products/shop
 const shopView = p => p.eval(`const q=s=>document.querySelector(s),qa=s=>[...document.querySelectorAll(s)];return {st:(q('#pr-shop-st')||{}).textContent||'',redo:(q('#pr-shop-redo')||{}).textContent||'',
     off:!!q('#pr-shop-off'),groups:qa('#pr-shop-list .shop-g').map(g=>g.dataset.urg+':'+g.querySelectorAll('.shop-it').length),links:qa('#pr-shop-list .picks a').map(a=>a.getAttribute('href')),
@@ -115,42 +125,167 @@ await run('v2-b-products', [
         S.ok(/选一下它是什么/.test(await text(p, '#sync-toast-el')) && !(await p.eval(`return (${DATA}.sk_proddefs1||[]).some(p=>p.name==='某个不知道是什么的')`)), '没选「这是什么」:不存(不默认成保湿)');
         S.ok(!p.errors.length, '0 console error', p.errors);
     }],
-    ['添加 · 拍成分表 → 确认入库 → 撤销', async ({ S, open }) => {
+    ['拍产品 · 一张接一张、相册多选、删一张、超上限、读不出来的,都说清楚', async ({ S, open }) => {
         const p = await open({ seed: 'full', mode: 'on', login: true });
         await tab(p, 'products', 400);
-        S.ok(await has(p, '#pr-scan-in') && /手动添加/.test(await text(p, '#pr-add')), '开通了:顶上「拍成分表」+「手动添加」');
-        await p.eval(`__AIF.vision={mode:'read_label',name:'CeraVe 保湿乳',role:'保湿',traits:['light','calm','bogus'],note:'含神经酰胺'};return 1`);
-        await setFile(p, '#pr-scan-in', tinyPng());
-        await p.waitFor(`!!document.getElementById('pr-label-ok')`, 6000);
-        const body = await p.eval(`return (__AIF.log||[]).filter(x=>x.p==='/api/vision').pop().body`);
-        S.ok(body.mode === 'read_label' && /^data:image\/jpeg;base64,/.test(body.image) && body.context && body.context.products, '/api/vision read_label:压成 JPEG 的图 + context', { mode: body.mode, img: String(body.image).slice(0, 30) });
-        const lb = await text(p, '#pr-label');
-        S.ok(/CeraVe 保湿乳/.test(lb) && /保湿/.test(lb) && /轻薄 · 镇静/.test(lb) && /新的一支/.test(lb) && /含神经酰胺/.test(lb), '读出来的先摆出来:认成什么、特性(只认词表里的)、会怎么入库、顾问说', lb);
-        S.ok(!(await p.eval(`return (${DATA}.sk_proddefs1||[]).some(x=>x.name==='CeraVe 保湿乳')`)), '没点「对，入库」之前货架不动');
-        await click(p, '#pr-label-ok', 300);
-        const np = await p.eval(`return (${DATA}.sk_proddefs1||[]).find(x=>x.name==='CeraVe 保湿乳')`);
-        S.ok(np && np.role === 'moist' && JSON.stringify(np.traits) === '["light","calm"]' && /入库|加进货架/.test(await text(p, '#pr-label')) && await has(p, '#pr-label-undo'), '「对，入库」:加进货架(角色 + 特性),留一个「撤销」', np);
-        await click(p, '#pr-label-undo', 300);
-        S.ok(!(await p.eval(`return (${DATA}.sk_proddefs1||[]).some(x=>x.name==='CeraVe 保湿乳')`)) && /已撤销/.test(await text(p, '#pr-label')), '撤销:刚加的那支连同开封日一起拿掉');
-        // 家里已有的:补特性
-        await p.eval(`__AIF.vision={mode:'read_label',name:'Cicaplast B5 修护霜',role:'修护',traits:['calm'],note:''};return 1`);
-        await setFile(p, '#pr-scan-in', tinyPng());
-        await p.waitFor(`!!document.getElementById('pr-label-ok')`, 6000);
-        S.ok(/家里已经有这支/.test(await text(p, '#pr-label')), '认出是货架上那支:说会把特性补进去');
-        await click(p, '#pr-label-ok', 300);
-        const c1 = await p.eval(`return ((${DATA}.sk_proddefs1||[]).find(x=>x.id==='cicaplast')||{}).traits`);
-        await click(p, '#pr-label-undo', 300);
-        const c2 = await p.eval(`return ((${DATA}.sk_proddefs1||[]).find(x=>x.id==='cicaplast')||{}).traits`);
-        S.ok(JSON.stringify(c1) === '["calm"]' && c2 === undefined, '补特性 → 撤销:定义整份换回改之前', { c1, c2 });
+        S.ok(/拍产品/.test(await text(p, '#pr-scan')) && /手动添加/.test(await text(p, '#pr-add')), '开通了:顶上「拍产品」+「手动添加」');
+        await click(p, '#pr-scan', 200);
+        const at = await p.eval(`const c=document.getElementById('scan-cam'),l=document.getElementById('scan-lib');return {cap:c.getAttribute('capture'),cm:c.multiple,lm:l.multiple,lc:l.hasAttribute('capture'),t:document.getElementById('scan-sheet').innerText}`);
+        S.ok(at.cap === 'environment' && !at.cm && at.lm && !at.lc, '「拍一张」直接开后置相机,「从相册选」能多选', at);
+        S.ok(/正面一张、背面成分表一张/.test(at.t) && /几件一起拍/.test(at.t) && /最多 10 张/.test(at.t) && /拍一张/.test(at.t), '写明一件能拍几面、几件能一起拍、最多 10 张', at.t);
+        for (let i = 1; i <= 3; i++) {
+            await setFile(p, '#scan-cam', PICS[i - 1]);
+            await p.waitFor(`document.querySelectorAll('#scan-dyn .shot').length===${i}`, 4000);
+        }
+        const s3 = await scanView(p);
+        S.ok(s3.n === 3 && s3.cam === '再拍一张' && s3.go === '认这 3 张' && /3 张 · 还能加 7 张/.test(s3.count) && s3.nos.join() === '1,2,3', '连着拍三张:都在,按钮换成「再拍一张」,缩略图标着第几张', s3);
+        const second = await p.eval(`return document.querySelectorAll('#scan-dyn .shot img')[1].src.length`);
+        await click(p, '#scan-dyn .shot:nth-child(2) .shot-x', 150);
+        const s2 = await scanView(p);
+        S.ok(s2.n === 2 && !s2.lens.includes(second) && s2.go === '认这 2 张', '删掉第 2 张:只少那一张', { s2, second });
+        await setFile(p, '#scan-lib', [PICS[0], PICS[1], PICS[2], BAD]);
+        await p.waitFor(`/读不出来/.test((document.getElementById('scan-msg')||{}).textContent||'')`, 5000);
+        const s5 = await scanView(p);
+        S.ok(s5.n === 5 && /有 1 张读不出来，没加进来/.test(s5.msg), '相册一次选 4 张、其中 1 张不是图:收 3 张,说清楚少了哪一张', s5);
+        await setFile(p, '#scan-lib', Array.from({ length: 8 }, (_, i) => PICS[i % 3]));
+        await p.waitFor(`document.querySelectorAll('#scan-dyn .shot').length===10 && /没加进来/.test((document.getElementById('scan-msg')||{}).textContent||'')`, 6000);
+        const s10 = await scanView(p);
+        S.ok(s10.n === 10 && /一次最多 10 张，多出来的 3 张没加进来/.test(s10.msg) && s10.camOff && s10.libOff && /满了/.test(s10.count) && s10.go === '认这 10 张', '再选 8 张:收到 10 张为止,说多出来 3 张没加;两个按钮停用', s10);
+        await click(p, '#scan-dyn .shot:nth-child(10) .shot-x', 150);
+        const s9 = await scanView(p);
+        S.ok(s9.n === 9 && !s9.camOff && !s9.libOff && !s9.msg, '删一张:又能加了', s9);
+        const pr = await design(p, '#scan-sheet .sheet');
+        S.ok(!pr.emoji.length && pr.minFs >= 12 && !pr.lowCr.length && !pr.smallN && !pr.styleAttrs.length && pr.red === 0, '纸墨:字号、对比度、触控 ≥44(删除键也是)、没有 style=', pr);
+        // 关掉弹层:照片不丢,页面上写着还没认;换页回来也在
+        await click(p, '#scan-sheet .sheet-x', 200);
+        S.ok(/拍了 9 张，还没认/.test(await text(p, '#pr-label-box')), '没认就关掉:产品页写着「拍了 9 张，还没认」', await text(p, '#pr-label-box'));
+        await tab(p, 'record', 200); await tab(p, 'products', 300);
+        await click(p, '#pr-label-box [data-lbl=open]', 200);
+        S.ok((await scanView(p)).n === 9, '「接着拍」:9 张都还在');
+        S.ok((await log(p, '/api/vision')) === 0, '到这里一次都没发出去');
+        await click(p, '#scan-sheet .sheet-x', 200);
+        await click(p, '#pr-label-box [data-lbl=drop]', 200);
+        S.ok(!(await text(p, '#pr-label-box')).trim(), '「不要了」:清掉', await text(p, '#pr-label-box'));
         S.ok(!p.errors.length, '0 console error', p.errors);
     }],
-    ['320 宽 · 读成分表:顾问说里的长网址不撑出横向滚动', async ({ S, open }) => {
+    ['拍产品 · 一次发完 → 认出几件给几件 → 都入库(方案只出一版)→ 单件撤销', async ({ S, open }) => {
+        const p = await open({ seed: 'full', mode: 'on', login: true });
+        await tab(p, 'products', 400);
+        await p.eval(`__AIF.vision={products:[{name:'CeraVe 保湿乳',role:'保湿',traits:['light','calm','bogus'],photos:[1,3],note:'含神经酰胺'},{name:'Northmoss 8%杏仁酸精华',role:'去角质',traits:['gentle-exfo','fragranced'],photos:[2],note:''},
+            {name:'',role:'精华',traits:[],photos:[4],note:'只看得到成分表'}],unused:[5],note:'第 5 张是牙膏，没列。'};__AIF.visionMs=600;return 1`);
+        const n0 = (await rows(p)).length, v0 = await p.eval(`return ((${DATA}.sk_regimen1||[]).slice(-1)[0]||{}).v||0`);
+        await scan(p, [PICS[0], PICS[1], PICS[2], PICS[0], PICS[1]]);
+        const busy = await text(p, '#pr-label-box');
+        S.ok(/在认这 5 张照片/.test(busy) && !(await has(p, '#scan-sheet')), '发出去以后弹层收起,页面上写着在认几张', busy);
+        await p.waitFor(`!!document.querySelector('#pr-label-box [data-lbl=ok]')`, 6000);
+        const b = await p.eval(`const l=(__AIF.log||[]).filter(x=>x.p==='/api/vision');const b=l[0].body;return {calls:l.length,mode:b.mode,n:b.images.length,jpeg:b.images.every(x=>/^data:image\\/jpeg;base64,/.test(x)&&x.length<=1000000),single:'image' in b,ctx:!!(b.context&&b.context.products)}`);
+        S.ok(b.calls === 1 && b.mode === 'read_label' && b.n === 5 && b.jpeg && !b.single && b.ctx, '/api/vision:5 张压成 JPEG 一次发完(单张 ≤100 万字符)+ context', b);
+        const L = await labelView(p);
+        S.ok(L.items.length === 3 && L.items[0].pics === 2 && L.items[1].pics === 1 && /认出 3 件/.test(L.t), '认出 3 件给 3 件;同一件的两张合成一件、摆着它用到的照片', L);
+        S.ok(/轻薄 · 镇静/.test(L.items[0].t) && /新的一支/.test(L.items[0].t) && /含神经酰胺/.test(L.items[0].t) && !/bogus/.test(L.t), '每件写认成什么、特性(只认词表里的)、会怎么入库、顾问说', L.items[0].t);
+        S.ok(!L.items[2].ok && L.items[0].ok && /没认出名字/.test(L.items[2].t) && /补上名字，再入库/.test(L.items[2].t), '没认出名字的那件:不能直接入库,让她补', L.items[2]);
+        S.ok(/第 5 张是牙膏/.test(L.t) && L.unused === 1, '没认出产品的那张说清楚,也把那张摆出来', L);
+        S.ok((await rows(p)).length === n0, '没点入库之前货架不动');
+        const pr = await design(p, '#pr-label-box');
+        S.ok(!pr.emoji.length && pr.minFs >= 12 && !pr.lowCr.length && !pr.smallN && !pr.styleAttrs.length && pr.red === 0, '纸墨:字号、对比度、触控 ≥44', pr);
+        S.ok(/都入库（2 件）/.test(L.t), '「都入库」只算能入库的 2 件', L.t);
+        await click(p, '#pr-label-box [data-lbl=all]', 400);
+        const d = await p.eval(`const d=${DATA};const f=n=>(d.sk_proddefs1||[]).find(x=>x.name===n);const h=d.sk_regimen1||[];return {a:f('CeraVe 保湿乳'),b:f('Northmoss 8%杏仁酸精华'),v:(h.slice(-1)[0]||{}).v,why:(h.slice(-1)[0]||{}).reason}`);
+        S.ok(d.a && d.a.role === 'moist' && JSON.stringify(d.a.traits) === '["light","calm"]' && d.b && d.b.role === 'acid' && d.a.id !== d.b.id && (await rows(p)).length === n0 + 2, '两件都进货架(角色 + 特性),没有重复', d);
+        S.ok(d.v === v0 + 1 && /CeraVe 保湿乳/.test(d.why) && /Northmoss/.test(d.why), '一次放两件:方案只重出一版,原因里两件都写', { v0, v: d.v, why: d.why });
+        const L2 = await labelView(p);
+        S.ok(L2.items[0].undo && L2.items[1].undo && /认出 3 件/.test(L2.t) && !L2.items[2].undo, '入库的两件各有「撤销」,没处理的那件还留着', L2);
+        await click(p, '#pr-label-box .pr-lbl[data-i="0"] [data-lbl=undo]', 300);
+        S.ok(!(await p.eval(`return (${DATA}.sk_proddefs1||[]).some(x=>x.name==='CeraVe 保湿乳')`)) && (await p.eval(`return (${DATA}.sk_proddefs1||[]).some(x=>x.name==='Northmoss 8%杏仁酸精华')`)) && /CeraVe 保湿乳 已撤销/.test((await labelView(p)).t), '撤销一件:只拿掉那一件(连同开封日),另一件不动');
+        await click(p, '#pr-label-box .pr-lbl[data-i="2"] [data-lbl=edit]', 300);
+        await p.eval(`document.getElementById('m-name').value='自己补的精华';[...document.querySelectorAll('#edit-sheet .sheet-actions .btn-primary')][0].click();return 1`); await sleep(300);
+        S.ok(await p.eval(`return (${DATA}.sk_proddefs1||[]).some(x=>x.name==='自己补的精华'&&x.role==='serum')`) && /自己补的精华 加进货架了/.test((await labelView(p)).t), '「读错了，改一下」:补上名字再入库');
+        await click(p, '#pr-label-box [data-lbl=close]', 200);
+        S.ok(!(await text(p, '#pr-label-box')).trim(), '都处理完:「收起」');
+        S.ok(!p.errors.length, '0 console error', p.errors);
+    }],
+    ['拍产品 · 断网 / 出错:照片还在,能再试、能换掉那一张;没认出来也不丢', async ({ S, open }) => {
+        const p = await open({ seed: 'full', mode: 'on', login: true });
+        await tab(p, 'products', 400);
+        await p.eval(`__AIF.mode='down';return 1`);
+        await scan(p, PICS);
+        await p.waitFor(`/没认成/.test(document.getElementById('pr-label-box').innerText)`, 6000);
+        let t = await text(p, '#pr-label-box');
+        S.ok(/没认成：顾问暂时连不上/.test(t) && /3 张照片都还在/.test(t), '断网:说没认成、3 张照片都还在', t);
+        await click(p, '#pr-label-box [data-lbl=open]', 200);
+        S.ok((await scanView(p)).n === 3, '「看照片」:三张原样在');
+        await click(p, '#scan-sheet .sheet-x', 200);
+        await p.eval(`__AIF.mode='on';__AIF.visionErr='第 3 张照片打不开，删掉或换一张再试。';return 1`);
+        await click(p, '#pr-label-box [data-lbl=open]', 150); await click(p, '#scan-go', 300);
+        await p.waitFor(`/第 3 张照片打不开/.test(document.getElementById('pr-label-box').innerText)`, 6000);
+        await click(p, '#pr-label-box [data-lbl=open]', 150); await click(p, '#scan-dyn .shot:nth-child(3) .shot-x', 150);
+        await p.eval(`delete __AIF.visionErr;__AIF.vision={products:[],unused:[1,2],note:'拍的是桌面。'};return 1`);
+        await click(p, '#scan-go', 300);
+        await p.waitFor(`/没认出护肤品/.test(document.getElementById('pr-label-box').innerText)`, 6000);
+        t = await text(p, '#pr-label-box');
+        S.ok(/没认出护肤品：拍的是桌面/.test(t) && /2 张照片都还在/.test(t), '删掉打不开的那张再认;一件都没认出来:说为什么,照片还在', t);
+        await p.eval(`__AIF.vision={products:[{name:'CeraVe 保湿乳',role:'保湿',traits:['light'],photos:[1,2],note:''}],unused:[],note:''};return 1`);
+        await click(p, '#pr-label-box [data-lbl=retry]', 300);
+        await p.waitFor(`!!document.querySelector('#pr-label-box [data-lbl=ok]')`, 6000);
+        const n = await p.eval(`return (__AIF.log||[]).filter(x=>x.p==='/api/vision').map(x=>x.body.images.length)`);
+        S.ok(n[n.length - 1] === 2 && !/照片都还在/.test(await text(p, '#pr-label-box')), '「再试一次」:用同一批照片再发,认成了就清掉', n);
+        // 还没确认就又拍一批:上一批没确认的留着,同一件并进去,不变成两条
+        await p.eval(`__AIF.vision={products:[{name:'cerave  保湿乳',role:'',traits:['calm'],photos:[1],note:'背面'},{name:'Votary Super Seed 面油',role:'面油',traits:['oil-based'],photos:[2],note:''}],unused:[],note:''};return 1`);
+        await scan(p, [PICS[0], PICS[1]]);
+        await p.waitFor(`document.querySelectorAll('#pr-label-box .pr-lbl').length===2`, 6000);
+        const L = await labelView(p);
+        S.ok(/CeraVe 保湿乳/.test(L.items[0].t) && /轻薄 · 镇静/.test(L.items[0].t) && L.items[0].pics === 3 && /面油/.test(L.items[1].t), '又拍一批:还没确认的留着,同一件并成一条(特性和照片合起来)', L);
+        S.ok(!p.errors.length, '0 console error', p.errors);
+    }],
+    ['拍产品 · 家里已有的补特性;只拍了正面不清掉她标过的;两件像同一支时不写进同一支', async ({ S, open }) => {
+        const p = await open({ seed: 'full', mode: 'on', login: true });
+        await tab(p, 'products', 400);
+        const traits = () => p.eval(`return ((${DATA}.sk_proddefs1||[]).find(x=>x.id==='cicaplast')||{}).traits`);
+        const one = async v => { await p.eval(`__AIF.vision=${JSON.stringify(v)};return 1`); await scan(p, [PICS[0]]); await p.waitFor(`!!document.querySelector('#pr-label-box [data-lbl=ok]')`, 6000); };
+        await one({ products: [{ name: 'Cicaplast B5 修护霜', role: '修护', traits: ['calm'], photos: [1], note: '' }], unused: [], note: '' });
+        S.ok(/家里已经有这支/.test(await text(p, '#pr-label-box')) && !(await has(p, '#pr-label-box [data-lbl=all]')), '认出是货架上那支:说会把特性补进去;只有一件就没有「都入库」');
+        await click(p, '#pr-label-box [data-lbl=ok]', 300);
+        const c1 = await traits();
+        await one({ products: [{ name: 'Cicaplast B5 修护霜', role: '修护', traits: [], photos: [1], note: '没拍到成分表' }], unused: [], note: '' });
+        S.ok(/没有要补的/.test(await text(p, '#pr-label-box')), '没读出特性:写明没有要补的');
+        await click(p, '#pr-label-box [data-lbl=ok]', 300);
+        const c2 = await traits();
+        S.ok(JSON.stringify(c1) === '["calm"]' && JSON.stringify(c2) === '["calm"]' && !(await has(p, '#pr-label-box [data-lbl=undo]')), '只拍了正面:原来的特性一个不动,也没有可撤销的', { c1, c2 });
+        await one({ products: [{ name: 'Cicaplast B5 修护霜 SPF50', role: '防晒', traits: ['light'], photos: [1], note: '' }, { name: 'Cicaplast B5 修护霜', role: '修护', traits: ['calm', 'occlusive'], photos: [1], note: '' }], unused: [], note: '' });
+        const L = await labelView(p);
+        S.ok(/新的一支/.test(L.items[0].t) && /家里已经有这支/.test(L.items[1].t), '两件名字像同一支:一模一样的那件对上货架,另一件当新的', L);
+        await click(p, '#pr-label-box .pr-lbl[data-i="0"] [data-lbl=skip]', 200);
+        S.ok(/没加/.test((await labelView(p)).items[0].t), '「这件不加」:收成一行');
+        await click(p, '#pr-label-box .pr-lbl[data-i="1"] [data-lbl=ok]', 300);
+        await click(p, '#pr-label-box .pr-lbl[data-i="1"] [data-lbl=undo]', 300);
+        S.ok(JSON.stringify(await traits()) === '["calm"]' && !(await p.eval(`return (${DATA}.sk_proddefs1||[]).some(x=>x.name==='Cicaplast B5 修护霜 SPF50')`)), '补特性 → 撤销:换回改之前;不加的那件没进货架', await traits());
+        S.ok(!p.errors.length, '0 console error', p.errors);
+    }],
+    ['拍产品 · 别处的入口:「手动添加」里、顾问的「拍什么？」', async ({ S, open }) => {
+        const p = await open({ seed: 'full', mode: 'on', login: true });
+        await tab(p, 'products', 400);
+        await click(p, '#pr-add', 200); await click(p, '#add-photo', 200);
+        S.ok(await has(p, '#scan-sheet') && !(await has(p, '#add-sheet')), '添加产品 → 「拍产品，自动认是什么」:打开同一个弹层');
+        await click(p, '#scan-sheet .sheet-x', 150);
+        await tab(p, 'advisor', 400); await click(p, '#adv-cam', 200);
+        S.ok(/拍产品，认是什么/.test(await text(p, '#adv-photo')), '顾问页「拍什么？」里有拍产品', await text(p, '#adv-photo'));
+        await click(p, '#adv-ph-label', 300);
+        S.ok(await has(p, '#scan-sheet') && /#\/products/.test(await hashOf(p)), '点了:到产品页,打开同一个弹层', await hashOf(p));
+        S.ok(!p.errors.length, '0 console error', p.errors);
+    }],
+    ['320 宽 · 拍产品:顾问说里的长网址和缩略图都不撑出横向滚动', async ({ S, open }) => {
         const p = await open({ seed: 'full', mode: 'on', login: true, width: 320 });
         await tab(p, 'products', 400);
-        await p.eval(`__AIF.vision={mode:'read_label',name:'CeraVe 保湿乳',role:'保湿',traits:['light'],note:'成分说明见 https://www.cerave.co.uk/skincare/moisturisers/moisturising-lotion-ingredients'};return 1`);
-        await setFile(p, '#pr-scan-in', tinyPng());
-        await p.waitFor(`!!document.getElementById('pr-label-ok')`, 6000);
-        const r = await p.eval(`return {sw:document.documentElement.scrollWidth,cw:document.documentElement.clientWidth,t:(document.getElementById('pr-label')||{}).innerText||''}`);
+        await p.eval(`__AIF.vision={products:[{name:'CeraVe 保湿乳',role:'保湿',traits:['light'],photos:[1,2,3,4,5,6,7],note:'成分说明见 https://www.cerave.co.uk/skincare/moisturisers/moisturising-lotion-ingredients'}],unused:[],note:''};return 1`);
+        await click(p, '#pr-scan', 200);
+        await setFile(p, '#scan-lib', Array.from({ length: 7 }, (_, i) => PICS[i % 3]));
+        await p.waitFor(`document.querySelectorAll('#scan-dyn .shot').length===7 && !document.querySelector('#scan-go').disabled`, 6000);
+        const sh = await p.eval(`const s=document.querySelector('#scan-sheet .sheet');return {sw:s.scrollWidth,cw:s.clientWidth}`);
+        const pr = await design(p, '#scan-sheet .sheet');
+        S.ok(sh.sw <= sh.cw && !pr.smallN, '弹层里 7 张缩略图折行,没有横向滚动,触控 ≥44', { sh, small: pr.small });
+        await click(p, '#scan-go', 200);
+        await p.waitFor(`!!document.querySelector('#pr-label-box [data-lbl=ok]')`, 6000);
+        const r = await p.eval(`return {sw:document.documentElement.scrollWidth,cw:document.documentElement.clientWidth,t:document.getElementById('pr-label-box').innerText}`);
         S.ok(/cerave\.co\.uk/.test(r.t) && r.sw <= r.cw, '「顾问说」那一格的网址折行,没有横向滚动', { sw: r.sw, cw: r.cw });
         S.ok(!p.errors.length, '0 console error', p.errors);
     }],

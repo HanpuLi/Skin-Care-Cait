@@ -27,8 +27,8 @@ Signed-in accounts on an invite list can use an AI adviser. Before the first aut
 - when a new user finishes setup, for a first routine;
 - once a week, when the adviser screen is first opened, for a weekly review (only if at least 3 days were logged in the last two weeks);
 - after the user marks a product as used up or running low (or makes another shelf change on this device), to judge whether to buy something;
-- when the user chats with the adviser, asks for a routine or weekly review, reads an ingredient label, or asks the adviser whether to buy something;
-- when the user runs a photo analysis: the one to three photos taken this time, plus the front photo from the previous analysis if it is still stored on this device (the user can choose not to include it).
+- when the user chats with the adviser, asks for a routine or weekly review, photographs products to add them (up to ten photos per request), or asks the adviser whether to buy something;
+- when the user runs a photo analysis: the photos taken this time (up to ten), plus the front photo from the previous analysis if it is still stored on this device (the user can choose not to include it).
 
 Each request carries the data needed to answer: the first word of the account's display name, products and their ingredient traits, the current routine, recent skin-state entries, face-map positions and notes, tonight's plan, the conversation text and any photo the user chooses to attach, and hormone-therapy context only if that user has enabled it in their own profile. For the operator's own account, the server may additionally attach health context that the operator maintains on the server, independently of the in-app setting. The server verifies the Firebase ID token and forwards the request to Anthropic's Claude API.
 

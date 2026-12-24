@@ -82,7 +82,12 @@
         if (p === '/api/chat') return sse(F.chat || [['delta', { t: '好的。' }], ['done', { text: '好的。', model: 'claude-test', effort: 'medium', cost: 0.01 }]]);
         if (p === '/api/plan') return wrap(F.plan || { rationale: '先稳住', rules: { acidCap: 1, acidName: '', acidZones: [], cleanse: '', repair: '', repairWhy: '' }, resting: [], gaps: [] });
         if (p === '/api/review') return wrap(F.review || { headline: '这周稳', summary: '没什么要改', wins: [], issues: [], adjustments: [] });
-        if (p === '/api/vision') return wrap(F.vision || { mode: 'read_label', name: '', role: '', traits: [], axes: {}, note: '' });
+        // 认产品:F.vision = {products[], unused[], note} 或 body => 同形状;F.visionErr 回 502;F.visionMs 让它慢一点
+        if (p === '/api/vision') {
+            if (F.visionMs) await new Promise(r => setTimeout(r, F.visionMs));
+            if (F.visionErr) return json(502, { error: F.visionErr });
+            return wrap((typeof F.vision === 'function' ? F.vision(body) : F.vision) || { products: [], unused: [], note: '' });
+        }
         if (p === '/api/note') return wrap(F.note || { note: '今晚照常，记得等脸干了再涂酸。' });
         if (p === '/api/feedback') return wrap(F.feedback || { text: '做得不错。', note_add: '', next_adjust: [], dropped: [] });
         if (p === '/api/swap') return wrap(F.swap || { to: '', why: '' });

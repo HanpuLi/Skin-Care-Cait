@@ -134,7 +134,7 @@ export async function setFile(p, sel, file) {
     const doc = await p.send('DOM.getDocument', { depth: -1 });
     const q = await p.send('DOM.querySelector', { nodeId: doc.result.root.nodeId, selector: sel });
     if (!q.result || !q.result.nodeId) throw new Error('没有文件框: ' + sel);
-    await p.send('DOM.setFileInputFiles', { nodeId: q.result.nodeId, files: [file] });
+    await p.send('DOM.setFileInputFiles', { nodeId: q.result.nodeId, files: [].concat(file) });
 }
 // 当前账号的信封里的记录(登录前是 sk_sync_v1:,认领后是 sk_sync_v1:<uid>)
 export const ENV = `(()=>{const ks=Object.keys(localStorage).filter(k=>k.startsWith('sk_sync_v1:'));const k=ks.find(x=>x!=='sk_sync_v1:')||ks[0];return JSON.parse(localStorage.getItem(k)).data})()`;

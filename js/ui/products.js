@@ -1,5 +1,5 @@
 // ══ 产品 ══════════════════════════════════════════════════════════════════════════════
-// 多页(DESIGN §3):#/products 首页 = 顶上「拍成分表 / 手动添加」→ 读完的成分表(确认才入库,入库后能撤销)→ 一行「要不要买」(→ 二级页,带一句现状)
+// 多页(DESIGN §3):#/products 首页 = 顶上「拍产品 / 手动添加」→ 认出来的几件(每件确认才入库,入库后能撤销)→ 一行「要不要买」(→ 二级页,带一句现状)
 //   → 货架(按角色排,一行一件,是链接:状态点、开封几周、保质期)→ 不要了的 / 空瓶记录(折叠,放最下面:不是主事,恢复 / 买回来了要在货架旁边做)。
 //   #/products/shop = 要不要买新的(顾问在后台判断;离线退回 engine/needs);#/products/item/<id> = 单个产品(状态、为什么、用完 / 快用完 / 不要了 / 编辑)。
 //   编辑仍是弹层(openEditSheet:自成一体的小任务),折叠区里有「怎么排」四项,写回 p.schedule。
@@ -11,7 +11,8 @@
 //    买哪一类仍由方案缺口和安全闸定;类里不设预算、不限品牌,英国能买到的线上线下都算,顾问只按好坏排前 3~5 名(Cait 11/10 定;11/11 定不查中国渠道。规则写在后端 SHOP_SYS),
 //    这里照名次画出来,每一环带一句排序依据。
 import { K, LOCAL_KEYS } from '../store.js';
-import { esc, ico, openSheet, closeSheet, toast, sysAlert } from './sheets.js';
+import { esc, ico, openSheet, closeSheet, hasSheet, toast, sysAlert } from './sheets.js';
+import { MAX_SHOTS, readShots, addedText, onFiles, newShot, shotsHtml } from './shots.js';
 import { shelfSeeded, DEFAULT_PD, ROLE_LABEL, ROLE_ORDER, TRAIT_DEFS, TRAIT_MAP, cleanTraits, traitsOf, hasTrait, statusOf, isSchedActive,
          normalStatusOf, normalizeStatuses, weeksOpen, prodUsageCount, emptyLogRows, visNotes, capsOf, ESSENTIAL_CAPS, ROLE_MAP, inferRole } from '../model/products.js';
 import { updateProfile } from '../model/profile.js';
@@ -79,7 +80,19 @@ function rawDefs(store) {
     return seeded ? normalizeStatuses(JSON.parse(JSON.stringify(DEFAULT_PD))) : [];
 }
 const PLAN_KEYS = ['role', 'traits', 'schedule'];
-function after(store, why, shop, today) { syncRegimen(store, why, true, today); shopLocalChange(shop); }
+function after(store, why, shop, today) {
+    if (_batch) { _batch.push([why, shop]); return; }
+    syncRegimen(store, why, true, today); shopLocalChange(shop);
+}
+// 一次放好几件进货架:方案只重出一版(原因合在一起写),不是每件出一版
+let _batch = null;
+function inBatch(store, today, fn) {
+    _batch = [];
+    let L; try { fn(); } finally { L = _batch; _batch = null; }
+    if (!L.length) return;
+    syncRegimen(store, L.slice(0, 3).map(x => x[0]).join('；') + (L.length > 3 ? '，等 ' + L.length + ' 件' : ''), true, today);
+    L.forEach(x => shopLocalChange(x[1]));
+}
 export function localAddProduct(store, o, today) {
     const name = String((o && o.name) || '').trim().slice(0, 80), role = (o && o.role) || '';
     if (!name || !role) return null;
@@ -197,24 +210,6 @@ export function openConsAddSheet(app) {
             closeSheet('cons-add-sheet');
             app.renderAll();
         } }] });
-}
-
-// ══ 照片:压到长边 max、JPEG,别上传原图 ═══════════════════════════════════════════════════
-export function imageToDataURL(file, max) {
-    max = max || 1280;
-    return new Promise((res, rej) => {
-        const url = URL.createObjectURL(file), img = new Image();
-        img.onload = () => {
-            const k = Math.min(1, max / Math.max(img.width || 1, img.height || 1));
-            const c = document.createElement('canvas');
-            c.width = Math.max(1, Math.round(img.width * k)); c.height = Math.max(1, Math.round(img.height * k));
-            c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-            URL.revokeObjectURL(url);
-            res(c.toDataURL('image/jpeg', 0.82));
-        };
-        img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('读不了这张图')); };
-        img.src = url;
-    });
 }
 
 // ══ 小工具 ══════════════════════════════════════════════════════════════════════════════
@@ -506,135 +501,219 @@ function paintShop() {
     if (nav) nav.outerHTML = shopNavHtml(app, app.world());
 }
 
-// ══ 读成分表(/api/vision read_label)→ 让她确认 → 入库 → 能撤销 ═════════════════════════════
-// label = {state:'busy'|'confirm'|'done'|'undone'|'error', at, data, role, traits[], matchId, newId, snap(改之前的定义), msg}
-let label = null;
-// 换账号:上一个人刚读的成分表(含撤销用的产品快照)、「要不要买」排着的那次都清掉(app.js clearLocalExtras 调;R.running 自带 uid 守卫)
-export function resetForUser() { label = null; clearTimeout(R.timer); R.timer = null; R.whyQ = []; R.again = false; R.err = null; }
+// ══ 拍产品(/api/vision,一次最多 MAX_SHOTS 张)→ 认出几件给几件 → 每件她确认才入库 → 能撤销 ═════════════════
+// 一件可以拍几面(正面、背面成分表),也可以一次拍好几件;同一件的几张由顾问合成一件(后端再按名字合一次)。
+// scan  = 拍好还没认的照片(只在内存,不存盘):{shots[{id, url}], msg, reading, opts}。关掉弹层、断网失败都不丢;换账号清
+// label = 认出来的:{owner, at, items[], busy(正在认的那几张 | null), err, note, unused[照片], opts}
+//   items[] = {state:'confirm'|'done'|'undone'|'skipped', data{name, note}, role, traits[], shots[这一件用到的照片], matchId, newId, snap(改之前的定义)}
+let scan = null, label = null;
+// 换账号:上一个人拍的照片、刚认出来的(含撤销用的产品快照)、「要不要买」排着的那次都清掉(app.js clearLocalExtras 调;R.running 自带 uid 守卫)
+export function resetForUser() { scan = null; label = null; closeSheet('scan-sheet'); closeSheet('scan-res'); clearTimeout(R.timer); R.timer = null; R.whyQ = []; R.again = false; R.err = null; }
 const ownerOf = app => (app.store && app.store.state && app.store.state.owner) || '';
-// 成分表结果只认读的那个账号:换了账号就当没有(不渲染、不入库、不撤销)
+// 认出来的只给拍的那个账号:换了账号就当没有(不渲染、不入库、不撤销)
 const labelMine = app => !!label && label.owner === ownerOf(app);
+const scanOf = app => (scan && scan.owner === ownerOf(app)) ? scan : (scan = { owner: ownerOf(app), shots: [], msg: '', reading: false, opts: {} });
 const norm = s => String(s || '').toLowerCase().replace(/[\s'’·\-_.,()（）%]/g, '');
+const sameName = (p, n) => norm(p.name) === norm(n);
 export function matchProduct(W, name) {
     const n = norm(name); if (n.length < 3) return null;
     const live = (W.products || []).filter(p => !p.hidden);
     return live.find(p => norm(p.name) === n) || live.find(p => norm(p.name).length >= 4 && (n.indexOf(norm(p.name)) >= 0 || norm(p.name).indexOf(n) >= 0)) || null;
 }
-// opts.sheet:读完直接打开预填好的编辑 sheet(引导里用:产品页的卡片被全屏引导挡着);opts.onSaved(id, wasNew)
-export async function readLabelFromFile(app, file, opts) {
-    opts = opts || {};
-    if (!file) return;
-    if (!app.ai.ready()) {
-        await app.ai.probe(true);
-        if (!app.ai.ready()) { toast(app.ai.state.down ? '顾问连不上，先手动加' : '顾问还没开通，先手动加'); openAddSheet(app, opts.sheet ? { stay: true, onSaved: opts.onSaved } : {}); return; }
-    }
-    let img;
-    try { img = await imageToDataURL(file, 1280); } catch (e) { toast(e.message); return; }
-    const owner = ownerOf(app);
-    label = { state: 'busy', at: Date.now(), owner };
-    paintLabel(app);
-    if (opts.sheet) toast('在读成分表…');
-    try {
-        const W = app.world();
-        const r = await app.ai.api.vision(buildSkincareContext(W, whoOf(app)), img, 'read_label');
-        if (ownerOf(app) !== owner) return;   // 等结果的时候换了账号:这是上一个人的成分表,丢掉
-        acceptLabel(app, (r && r.data) || {});
-        if (opts.sheet) { label.onSaved = opts.onSaved; labelAct(app, 'edit'); }
-    } catch (e) {
-        if (ownerOf(app) !== owner) return;
-        label = { state: 'error', at: Date.now(), msg: (e.code === 0 && !e.aborted ? '顾问暂时连不上，先手动加。' : e.message) || '顾问出错了', owner }; paintLabel(app); if (opts.sheet) toast('没读成：' + label.msg);
-    }
+// opts = {sheet:true(引导里用:产品页被全屏引导挡着,结果摆在弹层里), onSaved(id, wasNew)}
+export function openScan(app, opts) {
+    const S = scanOf(app); S.opts = opts || {}; S.msg = '';
+    const ov = openSheet({ id: 'scan-sheet', title: '拍产品', onClose: () => paintLabel(app), html: `
+        <p class="note">一件可以拍几面，比如正面一张、背面成分表一张；几件一起拍也行，顾问会分开认，同一件的几张合成一件。一次最多 ${MAX_SHOTS} 张。</p>
+        <div class="acts"><label class="btn file-btn">${ico('camera')}<span id="scan-cam-t"></span><input type="file" accept="image/*" capture="environment" id="scan-cam"></label>
+            <label class="btn file-btn">从相册选<input type="file" accept="image/*" multiple id="scan-lib" aria-label="从相册选，可以多选"></label></div>
+        <div id="scan-dyn"></div>` });
+    const pick = async files => {
+        S.msg = ''; S.reading = true; paintScan(app);
+        const r = await readShots(files, MAX_SHOTS - S.shots.length);
+        const room = Math.max(0, MAX_SHOTS - S.shots.length);
+        r.over += Math.max(0, r.urls.length - room);
+        r.urls.slice(0, room).forEach(u => S.shots.push(newShot(u)));
+        S.reading = false; S.msg = addedText(r); paintScan(app);
+    };
+    onFiles(ov.querySelector('#scan-cam'), pick); onFiles(ov.querySelector('#scan-lib'), pick);
+    ov.addEventListener('click', e => {
+        const x = e.target && e.target.closest && e.target.closest('[data-shot-x]');
+        if (x) { const i = S.shots.findIndex(y => y.id === +x.dataset.shotX); if (i >= 0) S.shots.splice(i, 1); S.msg = ''; paintScan(app); return; }
+        if (e.target && e.target.closest && e.target.closest('#scan-go')) runScan(app);
+    });
+    paintScan(app);
+    return ov;
 }
-// 结果先摆出来让她看:家里有这支 → 补特性;没有 → 新加一支。都要她点「对,入库」才写
-export function acceptLabel(app, d) {
-    const W = app.world();
-    const traits = cleanTraits(d.traits);
-    let role = ROLE_FROM_CN[String(d.role || '').trim()] || (ROLE_LABEL[d.role] ? d.role : '');
-    if (role === 'acid' && (traits.indexOf('clay') >= 0 || traits.indexOf('scrub') >= 0)) role = 'mask';
-    const hit = matchProduct(W, d.name);
-    label = { state: 'confirm', at: Date.now(), owner: ownerOf(app), data: { name: String(d.name || '').trim(), note: String(d.note || '').trim() }, role: hit ? (hit.role || role) : role, traits, matchId: hit ? hit.id : '' };
+// 只重画会变的那块:两个选照片的按钮不动(系统相机开着时重画会丢掉选回来的照片)
+function paintScan(app) {
+    const S = scanOf(app), box = document.getElementById('scan-dyn'); if (!box) return;
+    const n = S.shots.length, full = n >= MAX_SHOTS;
+    document.getElementById('scan-cam-t').textContent = n ? '再拍一张' : '拍一张';
+    ['scan-cam', 'scan-lib'].forEach(id => { const el = document.getElementById(id); el.disabled = full; });
+    const left = n > MAX_SHOTS ? '删掉 ' + (n - MAX_SHOTS) + ' 张再认' : full ? '满了，先认这一批' : '还能加 ' + (MAX_SHOTS - n) + ' 张';
+    box.innerHTML = (n ? shotsHtml(S.shots) : '')
+        + (S.reading || S.msg ? `<p class="note ink" id="scan-msg" role="status">${esc(S.reading ? '在读照片…' : S.msg)}</p>` : '')
+        + (n ? `<p class="meta" id="scan-count">${n} 张 · ${left}</p><div class="acts"><button type="button" class="btn btn-primary" id="scan-go"${S.reading || n > MAX_SHOTS ? ' disabled' : ''}>认这 ${n} 张</button></div>` : '');
+}
+export async function runScan(app) {
+    const S = scanOf(app), owner = ownerOf(app);
+    if (!S.shots.length || S.shots.length > MAX_SHOTS || S.reading) return;
+    if (labelMine(app) && label.busy) { toast('上一批还没认完，等它认完再点'); return; }
+    const sent = S.shots; S.shots = [];
+    // 上一批里还没确认的留着,处理完的收起来
+    const L = label = { owner, at: Date.now(), items: labelMine(app) ? label.items.filter(x => x.state === 'confirm') : [], busy: sent, err: '', note: '', unused: [], opts: S.opts };
+    closeSheet('scan-sheet');
+    if (S.opts.sheet) openSheet({ id: 'scan-res', title: '认出来的', html: '<div id="scan-res-box"></div>' });
     paintLabel(app);
-    return label;
+    const mine = () => ownerOf(app) === owner && label === L;   // 等结果的时候换了账号:这是上一个人的,丢掉
+    try {
+        if (!app.ai.ready()) {
+            await app.ai.probe(true);
+            if (!app.ai.ready()) throw new Error(app.ai.state.down ? '顾问暂时连不上。' : '顾问还没开通。');
+        }
+        const r = await app.ai.api.vision(buildSkincareContext(app.world(), whoOf(app)), sent.map(x => x.url));
+        if (!mine()) return;
+        L.busy = null;
+        if (!acceptLabels(app, (r && r.data) || {}, sent)) { L.err = '没认出护肤品' + (L.note ? '：' + L.note : '。'); L.note = ''; }
+    } catch (e) {
+        if (!mine()) return;
+        L.busy = null; L.err = '没认成：' + (e.message || '顾问出错了');
+    }
+    if (L.err) S.shots = sent.concat(S.shots);   // 没成:照片原样放回去
+    paintLabel(app);
+}
+// 认出来的先摆出来让她看:家里有这支 → 补特性;没有 → 新加一支。都要她点了才写。返回这次多了几件
+export function acceptLabels(app, d, shots) {
+    const L = label, W = app.world(), old = L.items.length, note = String(d.note || '').trim();
+    (Array.isArray(d.products) ? d.products : []).forEach(x => {
+        const name = String(x.name || '').trim(), traits = cleanTraits(x.traits), nt = String(x.note || '').trim();
+        let role = ROLE_FROM_CN[String(x.role || '').trim()] || '';
+        if (role === 'acid' && (traits.indexOf('clay') >= 0 || traits.indexOf('scrub') >= 0)) role = 'mask';
+        const pics = (Array.isArray(x.photos) ? x.photos : []).map(i => shots[i - 1]).filter(Boolean);
+        const dup = name && L.items.find(y => y.state === 'confirm' && sameName(y.data, name));   // 和上一批还没确认的是同一件:并进去
+        if (dup) { traits.forEach(t => { if (dup.traits.indexOf(t) < 0) dup.traits.push(t); }); dup.role = dup.role || role; dup.shots = dup.shots.concat(pics); if (nt) dup.data.note = (dup.data.note + ' ' + nt).trim(); return; }
+        L.items.push({ state: 'confirm', data: { name, note: nt }, role, traits, shots: pics, matchId: '' });
+    });
+    // 对上货架:两件都像同一支时,名字一模一样的那件算它,另一件当新的(顾问已经分成两件了,不能都写进同一支)
+    const open = L.items.filter(x => x.state === 'confirm'), hits = open.map(x => matchProduct(W, x.data.name));
+    open.forEach((x, i) => {
+        const h = hits[i];
+        const lose = h && open.some((y, j) => j !== i && hits[j] === h && (sameName(h, y.data.name) || (!sameName(h, x.data.name) && j < i)));
+        x.matchId = h && !lose ? h.id : '';
+        if (x.matchId) x.role = h.role || x.role;
+    });
+    L.note = note;
+    L.unused = (Array.isArray(d.unused) ? d.unused : []).map(i => shots[i - 1]).filter(Boolean);
+    return L.items.length - old || (Array.isArray(d.products) ? d.products.length : 0);
+}
+const canSave = x => x.state === 'confirm' && !!(x.matchId || (x.data.name && x.role));
+function labelItemHtml(W, x, i) {
+    const hit = x.matchId ? (W.products || []).find(p => p.id === x.matchId) : null;
+    const name = (hit && hit.name) || x.data.name || '没认出名字';
+    const b = (act, cls, txt) => `<button type="button" class="${cls}" data-lbl="${act}" data-i="${i}">${txt}</button>`;
+    if (x.state !== 'confirm') return `<div class="pr-lbl done" data-i="${i}"><span class="note">${esc(name)}${x.state === 'undone' ? ' 已撤销。' : x.state === 'skipped' ? ' 没加。' : x.newId ? ' 加进货架了。' : x.snap ? ' 的特性已补进货架。' : ' 本来就在货架上。'}</span>
+        ${x.state === 'done' && (x.newId || x.snap) ? b('undo', 'btn-link sm', '撤销') : x.state === 'skipped' ? b('back', 'btn-link sm quiet', '还是要加') : ''}</div>`;
+    const kv = [['认成', name + (x.role ? ' · ' + (ROLE_LABEL[x.role] || x.role) : ' · 没认出是什么')],
+        ['特性', x.traits.length ? x.traits.map(traitLabel).join(' · ') : '没读出特性'],
+        ['货架上', !hit ? '新的一支，会加进货架，开封日记今天' : x.traits.length ? '家里已经有这支，会把特性补进去' : '家里已经有这支，没有要补的']];
+    if (x.data.note) kv.push(['顾问说', x.data.note]);
+    return `<div class="pr-lbl" data-i="${i}"><p class="pr-label-name">${esc(name)}</p>
+        ${x.shots.length ? shotsHtml(x.shots, { del: false }) : ''}
+        <dl class="pr-kv">${kv.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+        <div class="acts">${canSave(x) ? b('ok', 'btn btn-primary', '对，入库') + b('edit', 'btn', '读错了，改一下') : b('edit', 'btn btn-primary', x.data.name ? '选一下是什么，再入库' : '补上名字，再入库')}</div>
+        ${b('skip', 'btn-link sm quiet', '这件不加')}</div>`;
 }
 function labelHtml(app, W) {
-    if (!labelMine(app)) return '';
-    const L = label;
-    if (L.state === 'busy') return `<div class="pr-label" id="pr-label"><p class="note" role="status">在读成分表…</p></div>`;
-    if (L.state === 'error') return `<div class="pr-label" id="pr-label"><p class="note">没读成：${esc(L.msg)}</p><div class="btn-row"><button type="button" class="btn-link sm" data-lbl="manual">手动加</button><button type="button" class="btn-link sm quiet" data-lbl="close">关掉</button></div></div>`;
-    const hit = L.matchId ? (W.products || []).find(p => p.id === L.matchId) : null;
-    const name = (hit && hit.name) || L.data.name || '没认出名字';
-    if (L.state === 'done' || L.state === 'undone') {
-        return `<div class="pr-label done" id="pr-label"><span class="note">${L.state === 'undone' ? '已撤销，货架回到读之前。' : esc(name) + (L.newId ? ' 加进货架了。' : ' 的特性已补进货架。')}</span>
-            ${L.state === 'done' ? `<button type="button" class="btn-link sm" data-lbl="undo" id="pr-label-undo">撤销</button>` : `<button type="button" class="btn-link sm quiet" data-lbl="close">关掉</button>`}</div>`;
+    const L = labelMine(app) ? label : null, S = scan && scan.owner === ownerOf(app) ? scan : null, left = S ? S.shots.length : 0;
+    const b = (act, cls, txt) => `<button type="button" class="${cls}" data-lbl="${act}">${txt}</button>`;
+    const pending = L && L.items.some(x => x.state === 'confirm'), ready = L ? L.items.filter(canSave).length : 0;
+    let h = '';
+    if (L && L.items.length) {
+        h += `<div class="sec-h"><span class="sec-t rev">${pending ? '认出 ' + L.items.length + ' 件' : '刚认的'}</span><span class="meta">${esc(hm(L.at))}</span></div>`
+            + L.items.map((x, i) => labelItemHtml(W, x, i)).join('');
+        if (ready > 1) h += `<div class="acts">${b('all', 'btn btn-primary', '都入库（' + ready + ' 件）')}</div>`;
+        if (L.note || L.unused.length) h += `<p class="note pr-lbl-note">${esc(L.note || '有 ' + L.unused.length + ' 张没认出是什么产品。')}</p>${L.unused.length ? shotsHtml(L.unused, { del: false }) : ''}`;
+        if (!pending && !L.busy) h += b('close', 'btn-link sm quiet', '收起');
     }
-    const kv = [['认成', name + (L.role ? ' · ' + (ROLE_LABEL[L.role] || L.role) : ' · 没认出是什么')],
-        ['特性', L.traits.length ? L.traits.map(traitLabel).join(' · ') : '没读出特性'],
-        ['货架上', hit ? '家里已经有这支，会把特性补进去' : '新的一支，会加进货架，开封日记今天']];
-    if (L.data.note) kv.push(['顾问说', L.data.note]);
-    return `<div class="pr-label" id="pr-label">
-        <div class="sec-h"><span class="sec-t rev">刚读完的成分表</span><span class="meta">${esc(hm(L.at))}</span></div>
-        <p class="pr-label-name">${esc(name)}</p>
-        <dl class="pr-kv">${kv.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
-        ${!hit && !L.role ? '<p class="note">没认出它是什么：点「读错了，改一下」选一下再入库。</p>' : ''}
-        <div class="acts"><button type="button" class="btn btn-primary" data-lbl="ok" id="pr-label-ok"${!hit && !L.role ? ' disabled' : ''}>对，入库</button>
-            <button type="button" class="btn" data-lbl="edit" id="pr-label-edit">读错了，改一下</button></div>
-    </div>`;
+    if (L && L.busy) h += `<p class="note" role="status">在认这 ${L.busy.length} 张照片，一般十几秒。可以先做别的，认好了摆在这里。</p>`;
+    else if (left && L && L.err) h += `<p class="note ink">${esc(L.err)}</p><p class="note">${left} 张照片都还在。</p><div class="btn-row">${b('retry', 'btn', '再试一次')}${b('open', 'btn-link sm', '看照片')}${b('manual', 'btn-link sm', '手动加')}${b('drop', 'btn-link sm quiet', '不要了')}</div>`;
+    else if (left && !hasSheet('scan-sheet')) h += `<p class="note ink">拍了 ${left} 张，还没认。</p><div class="btn-row">${b('open', 'btn', '接着拍')}${b('drop', 'btn-link sm quiet', '不要了')}</div>`;
+    return h ? `<div class="pr-label">${h}</div>` : '';
 }
 function rawDef(store, id) { const p = rawDefs(store).find(x => x.id === id); return p ? JSON.parse(JSON.stringify(p)) : null; }
-function labelAct(app, act) {
-    const store = app.store, t = app.today(), L = label;
+// 入库一件(她点了才走到这):返回产品 id;没写成 → ''
+function saveItem(app, x) {
+    const store = app.store, t = app.today();
+    if (x.matchId && !rawDef(store, x.matchId)) x.matchId = '';   // 认完之后那支从货架上撤销了:当新的一支加
+    if (x.matchId) {
+        if (x.traits.length) { x.snap = rawDef(store, x.matchId); localSetTraits(store, x.matchId, x.traits, t); }   // 没读出特性(只拍了正面)就不动:别把她自己标过的清掉
+    } else {
+        const np = localAddProduct(store, { name: x.data.name, role: x.role, traits: x.traits, notes: x.data.note ? ['顾问读成分表：' + x.data.note.slice(0, 80)] : [] }, t);
+        if (!np) return '';
+        x.newId = np.id;
+    }
+    x.state = 'done';
+    return x.newId || x.matchId;
+}
+function labelAct(app, act, i) {
+    const store = app.store, t = app.today(), L = label, S = scanOf(app);
+    const redraw = () => { app.renderAll(); paintLabel(app); };
+    if (act === 'retry' && S.shots.length > MAX_SHOTS) act = 'open';   // 认的时候又拍了新的,加起来超了:先打开让她删几张
+    if (act === 'open') { closeSheet('scan-res'); openScan(app, (L && L.opts) || S.opts); if (L) L.err = ''; paintLabel(app); return; }
+    if (act === 'drop') { S.shots = []; if (L) { L.err = ''; if (!L.items.length) label = null; } if (!label) closeSheet('scan-res'); paintLabel(app); return; }
     if (!L) return;
     if (!labelMine(app)) { label = null; paintLabel(app); return; }
-    if (act === 'close') { label = null; paintLabel(app); return; }
-    if (act === 'manual') { label = null; paintLabel(app); openAddSheet(app); return; }
-    if (act === 'ok' && L.state === 'confirm') {
-        if (L.matchId) {
-            L.snap = rawDef(store, L.matchId);
-            localSetTraits(store, L.matchId, L.traits.length ? L.traits : null, t);
-        } else {
-            const np = localAddProduct(store, { name: L.data.name, role: L.role, traits: L.traits, notes: L.data.note ? ['顾问读成分表：' + L.data.note.slice(0, 80)] : [] }, t);
-            if (!np) { toast('先写个名字、选一下它是什么'); return; }
-            L.newId = np.id;
-        }
-        L.state = 'done';
-        app.renderAll();
+    if (act === 'retry') { S.opts = L.opts; runScan(app); return; }
+    if (act === 'close') { label = null; closeSheet('scan-res'); paintLabel(app); return; }
+    if (act === 'manual') { closeSheet('scan-res'); openAddSheet(app, L.opts.sheet ? { stay: true, onSaved: L.opts.onSaved } : {}); return; }
+    const told = (pid, wasNew) => { if (pid && L.opts.onSaved) L.opts.onSaved(pid, wasNew); };
+    if (act === 'all') {
+        const did = [];
+        inBatch(store, t, () => L.items.filter(canSave).forEach(x => { const pid = saveItem(app, x); if (pid) did.push([pid, !!x.newId]); }));
+        redraw(); did.forEach(x => told(x[0], x[1]));
         return;
     }
-    if (act === 'edit' && L.state === 'confirm') {
-        const before = L.matchId ? rawDef(store, L.matchId) : null;
-        openEditSheet(app, L.matchId || null, { name: L.data.name, role: L.role, traits: L.traits, note: L.data.note ? '顾问读成分表：' + L.data.note : '顾问按成分表预填的，看一眼再存。' }, {
-            onSaved: (pid, wasNew) => { L.state = 'done'; if (wasNew) L.newId = pid; else { L.matchId = pid; L.snap = before; } if (L.onSaved) L.onSaved(pid, wasNew); }
+    const x = L.items[i]; if (!x) return;
+    if (act === 'ok' && canSave(x)) {
+        const pid = saveItem(app, x);
+        if (!pid) { toast('先写个名字、选一下它是什么'); return; }
+        redraw(); told(pid, !!x.newId);
+    } else if (act === 'edit' && x.state === 'confirm') {
+        const before = x.matchId ? rawDef(store, x.matchId) : null;
+        const hit = before && !x.traits.length ? null : x.traits;   // 家里有、又没读出特性:编辑框里照它现在的特性,不预填成空的
+        openEditSheet(app, x.matchId || null, { name: x.data.name, role: x.role, traits: hit, note: x.data.note ? '顾问读成分表：' + x.data.note : '顾问按照片预填的，看一眼再存。' }, {
+            onSaved: (pid, wasNew) => { x.state = 'done'; if (wasNew) { x.newId = pid; x.data.name = (rawDef(store, pid) || x.data).name; } else { x.matchId = pid; x.snap = before; } paintLabel(app); told(pid, wasNew); }
         });
-        return;
-    }
-    if (act === 'undo' && L.state === 'done') {
-        if (L.newId) localRemoveNewProduct(store, L.newId, t);
-        else if (L.snap) localReplaceDef(store, L.snap, t);
-        L.state = 'undone';
-        app.renderAll();
+    } else if (act === 'skip' && x.state === 'confirm') { x.state = 'skipped'; paintLabel(app); }
+    else if (act === 'back' && x.state === 'skipped') { x.state = 'confirm'; paintLabel(app); }
+    else if (act === 'undo' && x.state === 'done') {
+        if (x.newId) localRemoveNewProduct(store, x.newId, t);
+        else if (x.snap) localReplaceDef(store, x.snap, t);
+        x.state = 'undone';
+        redraw();
         toast('已撤销');
     }
 }
+const bindLabel = (box, app) => box.querySelectorAll('[data-lbl]').forEach(b => b.addEventListener('click', () => labelAct(app, b.dataset.lbl, +b.dataset.i)));
+// 同一份结果画在两个地方:产品页顶上;引导里是弹层(#scan-res-box)
 function paintLabel(app) {
-    const box = document.getElementById('pr-label-box');
-    if (!box) return;
-    box.innerHTML = labelHtml(app, app.world());
-    box.querySelectorAll('[data-lbl]').forEach(b => b.addEventListener('click', () => labelAct(app, b.dataset.lbl)));
+    ['pr-label-box', 'scan-res-box'].forEach(id => { const box = document.getElementById(id); if (box) { box.innerHTML = labelHtml(app, app.world()); bindLabel(box, app); } });
 }
 
 // ══ 添加 / 编辑 ═════════════════════════════════════════════════════════════════════════
-// 添加:拍成分表优先(顾问开通了才有),否则先选「这是什么」(推断不出来就问,绝不默认成保湿)
+// 添加:拍产品优先(顾问开通了才有),否则先选「这是什么」(推断不出来就问,绝不默认成保湿)
 // opts = {onSaved(id, wasNew), stay(不跳到产品页,引导里用)}
 export function openAddSheet(app, opts) {
     opts = opts || {};
     const canPhoto = app.ai.access() === 'on';
     openSheet({ id: 'add-sheet', title: '添加产品', html:
-        (canPhoto ? `<label class="btn btn-primary btn-block file-btn">${ico('camera')}拍成分表，自动认是什么<input type="file" accept="image/*" id="add-photo"></label>` : '') +
+        (canPhoto ? `<button type="button" class="btn btn-primary btn-block" id="add-photo">${ico('camera')}拍产品，自动认是什么</button>` : '') +
         `<div class="sec-t add-q">${canPhoto ? '或者手动加。' : ''}这是什么？</div>
         <div class="add-roles">${ADD_ROLES.map(([r, l]) => `<button type="button" class="btn" data-role="${r}">${esc(l)}</button>`).join('')}</div>`,
         onMount: ov => {
             const f = ov.querySelector('#add-photo');
-            if (f) f.addEventListener('change', () => { const file = f.files && f.files[0]; f.value = ''; closeSheet('add-sheet'); if (!opts.stay && app.show) app.show('products'); readLabelFromFile(app, file); });
+            if (f) f.addEventListener('click', () => { closeSheet('add-sheet'); if (!opts.stay && app.show) app.show('products'); openScan(app, opts.stay ? { sheet: true, onSaved: opts.onSaved } : {}); });
             ov.querySelectorAll('[data-role]').forEach(b => b.addEventListener('click', () => { closeSheet('add-sheet'); openEditSheet(app, null, { role: b.dataset.role }, opts); }));
         } });
 }
@@ -823,7 +902,7 @@ export function render(app) {
         </div>`;
     };
     return `<div class="title-row"><h1 class="page-title" id="products-h">${esc(title)}</h1><span class="meta" id="pr-count">${live.length ? live.length + ' 支' : ''}</span></div>
-        <div class="pr-top btn-row">${canPhoto ? `<label class="btn file-btn" id="pr-scan">${ico('camera')}拍成分表<input type="file" accept="image/*" id="pr-scan-in"></label>` : ''}
+        <div class="pr-top btn-row">${canPhoto ? `<button type="button" class="btn" id="pr-scan">${ico('camera')}拍产品</button>` : ''}
             <button type="button" class="${canPhoto ? 'btn-link quiet' : 'btn'}" id="pr-add">${canPhoto ? '手动添加' : ico('plus') + '添加产品'}</button></div>
         <div id="pr-label-box">${labelHtml(app, W)}</div>
         <nav class="grp nav-list" aria-label="产品">${shopNavHtml(app, W)}</nav>
@@ -847,8 +926,7 @@ export function mount(root, app) {
     const add = () => openAddSheet(app);
     const a = root.querySelector('#pr-add'); if (a) a.addEventListener('click', add);
     root.querySelectorAll('[data-go="add"]').forEach(b => b.addEventListener('click', add));
-    const sc = root.querySelector('#pr-scan-in');
-    if (sc) sc.addEventListener('change', () => { const f = sc.files && sc.files[0]; sc.value = ''; readLabelFromFile(app, f); });
+    const sc = root.querySelector('#pr-scan'); if (sc) sc.addEventListener('click', () => openScan(app));
     root.querySelectorAll('[data-restore]').forEach(b => b.addEventListener('click', () => { localRestoreProduct(app.store, b.dataset.restore, t()); app.renderAll(); }));
     root.querySelectorAll('[data-ungone]').forEach(b => b.addEventListener('click', () => {
         const r = localUnGone(app.store, b.dataset.ungone, t());
@@ -868,7 +946,7 @@ export function mount(root, app) {
         }));
     });
     const lb = root.querySelector('#pr-label-box');
-    if (lb) lb.querySelectorAll('[data-lbl]').forEach(b => b.addEventListener('click', () => labelAct(app, b.dataset.lbl)));
+    if (lb) bindLabel(lb, app);
     // 顾问开通状态还没核过:核完了再画一遍「要不要买」那一行的现状(不打断她)
     probeOnce(app, () => paintShop());
 }

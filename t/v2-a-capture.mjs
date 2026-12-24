@@ -1,5 +1,6 @@
 // A 路 · 拍照全套分析(无头 Chrome,假相机 + 假顾问后端 /api/assess,不花钱):
-//   按账号开关(没设过 = 只有主账号开;Cici 默认关)· 拍前提醒 · 轮廓框 + 正 / 左 / 右三张 · 打不开相机走系统相机 / 相册
+//   按账号开关(没设过 = 只有主账号开;Cici 默认关)· 拍前提醒 · 轮廓框 + 正 / 左 / 右 + 近照一张接一张拍(最多 10 张)· 打不开相机走系统相机 / 相册
+//   相册多选、改角度、删一张、超上限说清楚;断网失败 / 关掉这一页,拍好的都在,能接着用;多拍的都存进本机,不互相盖掉
 //   /api/assess 带上次的结构化结果 + 同设备上次的正脸照片 · 不能用 → 说为什么、重拍 · 能用 → 逐区分档带把握度、和上次比
 //   结构化结果进当天日志 photoAssess(同步),照片只进本机 IndexedDB · 建议的状态 / 位置点「确认记上」才写(照片分析不单独触发就医红线)
 //   「改一下」交给记皮肤的 sheet(建议做标记)· 出错能重试或只存照片
@@ -63,9 +64,9 @@ await run('v2-a-capture', [
         const p = await open({ seed: 'full', seedArg: `{profile:{photoAnalysis:true}}`, mode: 'on', login: true, hash: '#/record' });
         await tab(p, 'record', 300);
         const v = await p.eval(CAP + `return {cap:qa('#record [data-act=capture]').length,file:!!q('#rec-file')}`);
-        S.ok(v.cap === 2 && !v.file, '本人开了 + 顾问开通:顶上「拍一张」和照片那段「拍三张」都进拍照分析', v);
+        S.ok(v.cap === 2 && !v.file, '本人开了 + 顾问开通:顶上和照片那段的「拍照」都进拍照分析', v);
     }],
-    ['拍三张 → 顾问逐区看(带上次)→ 存结果和照片;「先不记」时状态不动、不亮红线', async ({ S, open }) => {
+    ['拍正 / 左 / 右 → 顾问逐区看(带上次)→ 存结果和照片;「先不记」时状态不动、不亮红线', async ({ S, open }) => {
         const p = await open({ seed: 'full', seedArg: SEED, after: AFTER, mode: 'on', aif: `{assess:${JSON.stringify(ASSESS)}}`, login: true, hash: '#/record' });
         await p.eval(PUT_PREV + ';return 1');
         await openCap(p);
@@ -77,12 +78,12 @@ await run('v2-a-capture', [
         S.ok(/会把 .* 那张正脸一起发过去/.test(intro.txt) && intro.noprev, '本机有上次的正脸照片:写明会一起发过去,并给「这次不带上次的照片」', intro.txt);
         await shootThree(p);
         const sh = await p.eval(CAP + `return {oval:!!q('#capture-sheet .cap-oval ellipse'),count:(q('.cap-count')||{}).textContent,go:(q('#cap-go')||{}).textContent,views:qa('.cap-view .meta').map(x=>x.textContent)}`);
-        S.ok(sh.oval, '画面上有脸部轮廓框', sh);
-        S.ok(/已拍 3 \/ 3/.test(sh.count) && sh.go === '开始分析' && sh.views.every(x => x === '拍好了'), '正 / 左 / 右三张拍好了', sh);
+        S.ok(!sh.oval, '三个角度都有了,自动换到近照:画面还开着,没有脸部轮廓框', sh);
+        S.ok(/已拍 3 \/ 10/.test(sh.count) && sh.go === '开始分析' && sh.views.join() === '拍好了,拍好了,拍好了,可选', '正 / 左 / 右三张拍好了,近照可拍可不拍', sh);
         await click(p, '#cap-go', 300);
         await p.waitFor(`!!document.querySelector('#capture-sheet .cap-overall')`, 8000);
-        const body = await p.eval(`const b=(__AIF.log||[]).find(x=>x.p==='/api/assess').body;return {n:b.images.length,jpeg:b.images.every(x=>/^data:image\\/jpeg;base64,/.test(x)),prev:b.previous&&b.previous.overall,pd:b.previous_date,pimg:(b.previous_image||'').slice(0,23),note:b.note||'',ctx:!!(b.context&&b.context.recentLogs),d3:__d(-3)}`);
-        S.ok(body.n === 3 && body.jpeg && body.ctx, '/api/assess:三张 JPEG + 上下文', body);
+        const body = await p.eval(`const b=(__AIF.log||[]).find(x=>x.p==='/api/assess').body;return {n:b.images.length,jpeg:b.images.every(x=>/^data:image\\/jpeg;base64,/.test(x)),prev:b.previous&&b.previous.overall,pd:b.previous_date,pimg:(b.previous_image||'').slice(0,23),note:b.note||'',labels:(b.labels||[]).join(),ctx:!!(b.context&&b.context.recentLogs),d3:__d(-3)}`);
+        S.ok(body.n === 3 && body.jpeg && body.ctx && body.labels === '正脸,左脸,右脸', '/api/assess:三张 JPEG,每张写明哪个角度 + 上下文', body);
         S.ok(body.prev === PREV.overall && body.pd === body.d3 && body.pimg === 'data:image/jpeg;base64,' && !body.note, '带上次的结构化结果、日期、同设备上次的正脸照片', body);
         const r = await p.eval(CAP + `return {ov:q('.cap-overall').textContent,txt:q('#cap-body').innerText,zones:qa('.cap-zones li').map(x=>x.innerText.replace(/\\s+/g,' ')),sug:(q('#cap-sug')||{}).textContent||''}`);
         S.ok(r.ov === ASSESS.overall && /和上次比：额头闭口比上次少了一些/.test(r.txt), '整体一句 + 和上次比', r);
@@ -176,7 +177,7 @@ await run('v2-a-capture', [
         S.ok(!en.photoAssess && !keys.some(k => k.indexOf(d0) >= 0), '不能用:不记结果、不存照片', { pa: en.photoAssess, keys });
         await click(p, '#capture-sheet [data-cap=retake]', 400);
         const s2 = await p.eval(CAP + `return {count:(q('.cap-count')||{}).textContent||'',cur:(q('#cap-v-front')||{getAttribute:()=>''}).getAttribute('aria-pressed')}`);
-        S.ok(/已拍 0 \/ 3/.test(s2.count) && s2.cur === 'true', '「重拍」:清空,从正脸开始', s2);
+        S.ok(/已拍 0 \/ 10/.test(s2.count) && s2.cur === 'true', '「重拍」:清空,从正脸开始', s2);
         S.ok(!p.errors.length, '0 console error', p.errors);
     }],
     ['打不开相机 → 系统相机 / 相册;只拍了正脸也能分析;出错 → 再试一次 / 只存照片', async ({ S, open }) => {
@@ -184,16 +185,16 @@ await run('v2-a-capture', [
         await openCap(p);
         await click(p, '#capture-sheet [data-cap=start]', 600);
         await p.waitFor(`/相机没打开/.test((document.getElementById('cap-body')||{}).innerText||'')`, 4000);
-        const a = await p.eval(CAP + `return {file:!!q('#cap-file'),cap:q('#cap-file').getAttribute('capture'),lbl:q('#cap-file').closest('label').textContent.trim(),go:q('#cap-go').disabled}`);
-        S.ok(a.file && a.cap === 'user' && /拍照或从相册选/.test(a.lbl) && a.go, '相机没给权限:换成系统相机 / 相册;没正脸不能分析', a);
+        const a = await p.eval(CAP + `return {oval:!!q('#capture-sheet .cap-oval ellipse'),lib:!!q('#cap-lib')&&q('#cap-lib').multiple&&!q('#cap-lib').hasAttribute('capture'),cap:q('#cap-file').getAttribute('capture'),lbl:q('#cap-file').closest('label').textContent.trim(),go:q('#cap-go').disabled}`);
+        S.ok(a.lib && a.cap === 'user' && a.lbl === '拍照' && a.go && a.oval, '相机没给权限:换成系统相机 + 从相册选(能多选);没正脸不能分析', a);
         await setFile(p, '#cap-file', path.join(ROOT, 'icon-192.png'));
-        await p.waitFor(`/已拍 1 \\/ 3/.test((document.querySelector('.cap-count')||{}).textContent||'')`, 4000);
+        await p.waitFor(`/已拍 1 \\/ 10/.test((document.querySelector('.cap-count')||{}).textContent||'')`, 4000);
         const b = await p.eval(CAP + `return {go:q('#cap-go').textContent,dis:q('#cap-go').disabled,cur:q('#cap-v-left').getAttribute('aria-pressed')}`);
         S.ok(b.go === '先分析这几张' && !b.dis && b.cur === 'true', '正脸有了:能先分析;自动跳到左脸', b);
         await click(p, '#cap-go', 300);
         await p.waitFor(`/这次没分析成/.test((document.getElementById('cap-body')||{}).innerText||'')`, 6000);
-        const body = await p.eval(`const b=(__AIF.log||[]).find(x=>x.p==='/api/assess').body;return {n:b.images.length,note:b.note||''}`);
-        S.ok(body.n === 1 && /正脸/.test(body.note), '只拍了正脸:送 1 张,并说明是哪几张', body);
+        const body = await p.eval(`const b=(__AIF.log||[]).find(x=>x.p==='/api/assess').body;return {n:b.images.length,labels:(b.labels||[]).join()}`);
+        S.ok(body.n === 1 && body.labels === '正脸', '只拍了正脸:送 1 张,写明是正脸', body);
         const c = await p.eval(CAP + `return {txt:q('#cap-body').innerText,retry:!!q('#capture-sheet [data-cap=go]'),keep:!!q('#capture-sheet [data-cap=keep]')}`);
         S.ok(/顾问这会儿忙/.test(c.txt) && c.retry && c.keep, '出错:说原因,能「再试一次」或「只存照片」', c);
         S.ok(!(await p.eval(`return ${TODAY_EN}`)).photoAssess, '出错:不写结果');
@@ -201,6 +202,85 @@ await run('v2-a-capture', [
         const keys = await p.eval(`return ${IDB_KEYS}`), d0 = await p.eval(`return __d(0)`);
         S.ok(keys.includes('u-test__' + d0 + '__front') && await p.eval(`return !document.getElementById('capture-sheet')`), '「先不分析，只存照片」:正脸进本机,关掉', keys);
         S.ok(!p.errors.length, '0 console error', p.errors.filter(x => !/502/.test(x)));
+    }],
+    ['一直拍:近照接着拍、相册多选、改角度、删一张、满 10 张;断网失败 / 关掉都不丢;全部存进本机', async ({ S, open }) => {
+        const p = await open({ seed: 'full', seedArg: SEED, after: AFTER, mode: 'on', aif: `{assess:${JSON.stringify(ASSESS)}}`, login: true, hash: '#/record' });
+        const view = () => p.eval(CAP + `return {n:qa('#capture-sheet .shot').length,caps:qa('#capture-sheet .shot .meta').map(x=>x.textContent).join(),views:qa('.cap-view .meta').map(x=>x.textContent).join(),cur:(qa('.cap-view').find(x=>x.getAttribute('aria-pressed')==='true')||{dataset:{}}).dataset.v,
+            count:(q('.cap-count')||{}).textContent||'',msg:(q('#cap-msg')||{}).textContent||'',guide:(q('#cap-guide')||{}).textContent||'',snap:q('#cap-snap')?!q('#cap-snap').disabled:null,file:q('#cap-file')?q('#cap-file').disabled:null,top:q('#cap-snap')?Math.round(q('#cap-snap').getBoundingClientRect().top):0}`);
+        await openCap(p);
+        await shootThree(p);
+        const v3 = await view();
+        await p.eval(`window.__vid=document.getElementById('cap-video');return 1`);
+        for (let i = 0; i < 2; i++) await click(p, '#cap-snap', 80);   // 不等画面重新准备好,连着点
+        const v5 = await view();
+        S.ok(v3.cur === 'near' && v5.n === 5 && v5.cur === 'near' && v5.views === '拍好了,拍好了,拍好了,2 张' && v5.caps === '1 正脸,2 左脸,3 右脸,4 近照,5 近照', '三个角度拍完停在近照,连着拍都收得到,缩略图标着第几张、什么角度', v5);
+        S.ok(await p.eval(`return document.getElementById('cap-video')===window.__vid`) && v5.top === v3.top, '连着拍:画面不重开,「拍这张」的位置不动', { a: v3.top, b: v5.top });
+        // 特意回到正脸再补一张:停在正脸
+        await click(p, '#cap-v-front', 80); await click(p, '#cap-snap', 150);
+        const v6 = await view();
+        S.ok(v6.n === 6 && v6.cur === 'front' && /^2 张/.test(v6.views), '回到正脸再补一张:正脸 2 张,还停在正脸', v6);
+        // 点缩略图看大图,标错了改角度
+        await click(p, '#capture-sheet .shot:nth-child(6) .shot-b', 100);
+        const sel = await p.eval(CAP + `return {img:!!q('#capture-sheet .cap-img'),guide:q('#cap-guide').textContent,snap:!!q('#cap-snap'),del:!!q('#capture-sheet [data-cap=del]')}`);
+        S.ok(sel.img && /第 6 张，标的是正脸/.test(sel.guide) && !sel.snap && sel.del, '点缩略图:放大看这一张,写着标的是哪个角度', sel);
+        await click(p, '#cap-v-left', 100); await click(p, '#capture-sheet [data-cap=unsel]', 100);
+        const v6b = await view();
+        S.ok(v6b.views === '拍好了,2 张,拍好了,2 张' && /6 左脸/.test(v6b.caps), '看着这一张点「左脸」:改的是这一张的角度', v6b);
+        // 删掉唯一一张右脸 → 接下来就补拍右脸
+        await click(p, '#capture-sheet .shot:nth-child(3) .shot-x', 100);
+        const v5b = await view();
+        S.ok(v5b.n === 5 && v5b.cur === 'right' && /没拍/.test(v5b.views), '删掉唯一一张右脸:只少这一张,接下来补拍右脸', v5b);
+        // 相册多选 7 张(1 张不是图):第一张补右脸,其余近照;满 10 张
+        await setFile(p, '#cap-lib', ['icon-192.png', 'icon-512.png', 'package.json', 'icon-180.png', 'icon-192.png', 'icon-512.png', 'icon-180.png'].map(f => path.join(ROOT, f)));
+        await p.waitFor(`/没加进来/.test((document.getElementById('cap-msg')||{}).textContent||'')`, 6000);
+        const v9 = await view();
+        S.ok(v9.n === 9 && v9.views === '拍好了,2 张,拍好了,5 张' && /一次最多 10 张，多出来的 2 张没加进来。有 1 张读不出来/.test(v9.msg), '相册多选:按空位收,超出几张、读不出几张都说清楚', v9);
+        await click(p, '#cap-snap', 150);
+        const v10 = await view();
+        S.ok(v10.n === 10 && v10.snap === false && v10.file === true && /满 10 张/.test(v10.guide) && /已拍 10 \/ 10/.test(v10.count), '满 10 张:拍和选都停用,说清楚', v10);
+        // 断网:失败了照片都在,回去能看、能接着分析
+        await p.eval(`__AIF.mode='down';return 1`);
+        await click(p, '#cap-go', 200);
+        await p.waitFor(`/这次没分析成/.test((document.getElementById('cap-body')||{}).innerText||'')`, 6000);
+        const er = await p.eval(`return document.getElementById('cap-body').innerText`);
+        S.ok(/10 张照片都还在/.test(er) && /再试一次/.test(er) && /回去看照片/.test(er) && /先不分析，只存照片/.test(er), '断网:说没分析成、10 张都还在', er);
+        await click(p, '#capture-sheet [data-cap=back]', 200);
+        S.ok((await view()).n === 10, '「回去看照片」:10 张都在');
+        // 关掉这一页再打开:还在
+        await click(p, '#capture-sheet .sheet-x', 200);
+        await click(p, '.rec-q-acts [data-act=capture]', 300);
+        const dr = await p.eval(CAP + `return {t:(q('#cap-draft')||{}).textContent||'',b:(q('#capture-sheet [data-cap=start]')||{}).textContent}`);
+        S.ok(/刚才拍的 10 张还没分析，都还在/.test(dr.t) && dr.b === '接着拍', '关掉再打开:写着刚才拍的 10 张都还在', dr);
+        await p.waitFor(`!document.querySelector('#capture-sheet [data-cap=start]').disabled`, 3000);
+        await click(p, '#capture-sheet [data-cap=start]', 200);
+        await p.eval(`__AIF.mode='on';__AIF.assessMs=500;return 1`);
+        const before = await log(p, '/api/assess');
+        await click(p, '#cap-go', 100);
+        await click(p, '#capture-sheet .sheet-x', 100); await click(p, '.rec-q-acts [data-act=capture]', 100);
+        S.ok(!(await p.eval(`return !!document.getElementById('capture-sheet')`)) && /还在看刚才那几张/.test(await p.eval(`return document.getElementById('sync-toast-el').textContent`)), '分析着的时候再点拍照:不开第二份(同一批不会发两次)');
+        await p.waitFor(`!!(${TODAY_EN}.photoAssess)`, 8000);
+        const body = await p.eval(`const l=(__AIF.log||[]).filter(x=>x.p==='/api/assess');const b=l[l.length-1].body;return {n:b.images.length,labels:(b.labels||[]).join(),small:b.images.every(x=>x.length<=1000000),prev:!!b.previous,calls:l.length}`);
+        S.ok(body.n === 10 && body.labels === '正脸,左脸,近照,近照,左脸,右脸,近照,近照,近照,近照' && body.small && body.prev && body.calls === before + 1, '10 张一次发完,角度一一对应,单张 ≤100 万字符,照样带上次的结果', body);
+        await sleep(400);
+        const keys = (await p.eval(`return ${IDB_KEYS}`)), d0 = await p.eval(`return __d(0)`);
+        const mine = keys.filter(k => k.indexOf('u-test__' + d0 + '__') === 0).map(k => k.split('__')[2]).sort();
+        S.ok(mine.join() === ['front', 'left', 'left2', 'near', 'near2', 'near3', 'near4', 'near5', 'near6', 'right'].join(), '10 张都存进本机,各有各的位置,一张没丢', mine);
+        // 看大图能一张张切;「删掉照片」这天的全删
+        await tab(p, 'tonight', 150); await tab(p, 'record', 400);
+        await p.waitFor(`!document.querySelector('#rec-today .thumb-b').hidden`, 3000);
+        await click(p, '#rec-today .thumb-b', 400);
+        const ph = await p.eval(CAP + `return {b:qa('#photo-view [data-ph]').map(x=>x.textContent),h:Math.min(...qa('#photo-view [data-ph]').map(x=>x.getBoundingClientRect().height)),sw:q('#photo-view .sheet').scrollWidth<=q('#photo-view .sheet').clientWidth}`);
+        S.ok(ph.b.join() === '正脸,左脸,左脸 2,右脸,近照,近照 2,近照 3,近照 4,近照 5,近照 6' && ph.h >= 44 && ph.sw, '看大图:10 张都能切,按钮折行、≥44px', ph);
+        await p.eval(`document.querySelectorAll('#sheet-root .sheet-ov').forEach(o=>o.remove());return 1`);
+        // 再开一次:上一批已经用掉,从头开始
+        await click(p, '.rec-q-acts [data-act=capture]', 300);
+        S.ok(!(await p.eval(`return !!document.getElementById('cap-draft')`)), '分析成了:那一批清掉,下次从头拍');
+        await p.eval(`document.querySelectorAll('#sheet-root .sheet-ov').forEach(o=>o.remove());return 1`);
+        await click(p, '#rec-today [data-act=sheet]', 300);
+        await p.waitFor(`!document.getElementById('sk-delphoto').hidden`, 3000);
+        await p.eval(`document.getElementById('sk-delphoto').click();await new Promise(r=>setTimeout(r,150));[...document.querySelectorAll('#sheet-root .sheet-ov:last-child .sheet-actions .btn')].find(b=>b.textContent==='删掉').click();await new Promise(r=>setTimeout(r,400));return 1`);
+        S.ok(!(await p.eval(`return ${IDB_KEYS}`)).some(k => k.indexOf('u-test__' + d0) === 0), '「删掉照片」:这天多拍的也一起删干净');
+        S.ok(!p.errors.length, '0 console error', p.errors);
     }],
     ['「改一下」:交给记皮肤的 sheet,建议做标记(点了才写)', async ({ S, open }) => {
         const p = await open({ seed: 'full', seedArg: SEED, mode: 'on', aif: `{assess:${JSON.stringify(ASSESS)}}`, login: true, hash: '#/record' });

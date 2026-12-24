@@ -15,7 +15,7 @@ import { syncRegimen } from '../model/regimen.js';
 import { applyPlan } from '../ai/apply.js';
 import { buildSkincareContext } from '../ai/context.js';
 import { dataNoticeSeen, openDataNotice } from './advisor.js';
-import { openAddSheet, readLabelFromFile, holdShop } from './products.js';
+import { openAddSheet, openScan, holdShop } from './products.js';
 import { MINIMAL_DESC, FULL_DESC, skinChipsHtml, bindSkinChips } from './settings.js';
 import { everyText } from './shower.js';
 import { showerEvery } from '../model/week.js';
@@ -89,8 +89,8 @@ function stepHtml(app) {
     if (s === 'shelf') {
         const live = (W.products || []).filter(p => !p.hidden);
         const canPhoto = app.ai.access() === 'on' && !!curUser(app);
-        return { title: '家里有什么？', html: `<p class="note">一支一支加。有一支洁面、一支保湿，今晚就能排出来。</p>
-            <div class="acts">${canPhoto ? `<label class="btn btn-primary file-btn">${ico('camera')}拍成分表<input type="file" accept="image/*" id="ob-photo"></label>` : ''}<button type="button" class="btn" data-ob="add">手动加</button></div>
+        return { title: '家里有什么？', html: `<p class="note">${canPhoto ? '几件一起拍，或者一支一支加。' : '一支一支加。'}有一支洁面、一支保湿，今晚就能排出来。</p>
+            <div class="acts">${canPhoto ? `<button type="button" class="btn btn-primary" data-ob="scan" id="ob-photo">${ico('camera')}拍产品</button>` : ''}<button type="button" class="btn" data-ob="add">手动加</button></div>
             ${live.length ? `<div class="ob-list"><div class="sec-t">加好了 ${live.length} 件</div><div class="rows">${live.map(p => `<div class="row"><span class="row-main"><span class="lede">${esc(p.name)}</span></span><span class="note">${esc(ROLE_LABEL[p.role] || '还没选是什么')}</span></div>`).join('')}</div></div>` : ''}
             <div class="acts ob-next"><button type="button" class="btn${live.length ? ' btn-primary' : ''}" data-ob="next">${live.length ? '好了' : '稍后再说'}</button></div>` };
     }
@@ -156,6 +156,7 @@ function bind(ov, app) {
             updateProfile(app.store, p => { p.minimalMode = min; p.showJournal = !min; });
             app.renderAll(); advance(app);
         } else if (a === 'add') openAddSheet(app, { stay: true, onSaved: () => refreshOobe(app) });
+        else if (a === 'scan') openScan(app, { sheet: true, onSaved: () => refreshOobe(app) });
         else if (a.indexOf('state-') === 0) {
             const v = a.slice(6);
             updateProfile(app.store, p => { p.startState = v; if (v === 'care') p.careAt = p.careAt || app.today(); else delete p.careAt; });
@@ -173,8 +174,6 @@ function bind(ov, app) {
             app.renderAll(); paint(app);
         }
     }));
-    const ph = ov.querySelector('#ob-photo');
-    if (ph) ph.addEventListener('change', () => { const f = ph.files && ph.files[0]; ph.value = ''; if (f) readLabelFromFile(app, f, { sheet: true, onSaved: () => refreshOobe(app) }); });
     const sk = ov.querySelector('.ob[data-step="skin"]');
     if (sk) bindSkinChips(sk, app, () => paint(app));
 }

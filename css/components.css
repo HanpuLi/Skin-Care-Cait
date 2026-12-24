@@ -20,6 +20,7 @@
 .acts>:only-child{grid-column:1/-1}
 .file-btn{position:relative;overflow:hidden;cursor:pointer}
 .file-btn input{position:absolute;inset:0;opacity:0;cursor:pointer;font-size:16px}
+.file-btn:has(input:disabled){opacity:.4;cursor:default}
 .chips{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
 .chip{display:inline-flex;align-items:center;justify-content:center;gap:var(--sp-2);min-height:44px;min-width:44px;padding:0 var(--sp-3);border-radius:var(--r-ctl);font:16px/22px var(--serif);color:var(--ink);
   box-shadow:inset 0 0 0 1px var(--line-ctl);transition:background-color .15s,box-shadow .15s}
@@ -75,3 +76,14 @@
 .fold-sum .sec-t{display:block}
 .fold-sum .lede{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fold-body{padding-bottom:var(--sp-4)}
+/* ── 拍好的照片(js/ui/shots.js):一排四张缩略图;删除键叠在右上角,看着 24、点得到 44 ── */
+.shots{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-2);margin-top:var(--sp-3)}
+.shot{position:relative;min-width:0;text-align:center}
+.shot-b{display:block;width:100%;padding:0;border-radius:var(--r-ctl);overflow:hidden;aspect-ratio:3/4;background:var(--tint)}
+.shot-b img{display:block;width:100%;height:100%;object-fit:cover}
+.shot.cur .shot-b{outline:2px solid var(--ink);outline-offset:1px}
+.shot-x{position:absolute;top:0;right:0;width:44px;height:44px;padding:0;display:grid;place-items:start end}
+.shot-x span{display:grid;place-items:center;width:24px;height:24px;margin:4px 4px 0 0;border-radius:50%;background:var(--sheet);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line-ctl)}
+.shots.ro{grid-template-columns:repeat(auto-fill,48px)}
+:root[data-theme="dark"] .shot-b img{filter:brightness(.86) contrast(.96)}
+@media(max-width:340px){.shots:not(.ro){grid-template-columns:repeat(3,minmax(0,1fr))}}

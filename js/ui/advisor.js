@@ -12,7 +12,8 @@ import { K, LOCAL_KEYS } from '../store.js';
 import { esc, ico, openSheet, closeSheet, toast, sysConfirm } from './sheets.js';
 import { renderGuide, bindGuide } from './guide.js';
 import { navRow, weekSettingsHtml, bindWeekSettings } from './settings.js';
-import { ensureShopRunner, readLabelFromFile, imageToDataURL } from './products.js';
+import { ensureShopRunner, openScan } from './products.js';
+import { readImage } from './shots.js';
 import { regimenRules, maxAcidPerWeek, repairUse, repairReason, zonesAvoiding, currentRegimen } from '../engine/rules.js';
 import { safetyGate } from '../engine/gate.js';
 import { acidLadder, LADDER_STEP_N, LADDER_MAX } from '../engine/ladder.js';
@@ -665,19 +666,21 @@ export function askAdvisor(app, text) {
     else if (app.show) app.show('advisor'); else app.renderScreen('advisor');
 }
 
-// ── 拍照:拍成分表(去产品页认)/ 随这条消息发一张 ──
+// ── 拍照:拍产品(去产品页认)/ 随这条消息发一张 ──
 function photoMenu(app) {
     openSheet({ id: 'adv-photo', title: '拍什么？', html: `<div class="acts stack-acts">
-        <label class="btn btn-block file-btn">${ico('camera')}拍成分表，认是什么产品<input type="file" accept="image/*" id="adv-ph-label"></label>
+        <button type="button" class="btn btn-block" id="adv-ph-label">${ico('camera')}拍产品，认是什么</button>
         <label class="btn btn-block file-btn">${ico('camera')}随这条消息发一张图<input type="file" accept="image/*" id="adv-ph-attach"></label></div>
         <p class="note">拍皮肤做全套分析在「记录」里。照片只在发出去的这一次用，不会存到服务器。</p>`,
         onMount: ov => {
             const lb = ov.querySelector('#adv-ph-label'), at = ov.querySelector('#adv-ph-attach');
-            lb.addEventListener('change', () => { const f = lb.files && lb.files[0]; lb.value = ''; closeSheet('adv-photo'); if (!f) return; app.show('products'); readLabelFromFile(app, f); });
+            lb.addEventListener('click', () => { closeSheet('adv-photo'); app.show('products'); openScan(app); });
             at.addEventListener('change', async () => {
                 const f = at.files && at.files[0]; at.value = ''; closeSheet('adv-photo'); if (!f) return;
                 const ta = document.getElementById('adv-text'); if (ta) ST.draft = ta.value;
-                try { ST.img = await imageToDataURL(f, 1024); } catch (e) { toast(e.message); return; }
+                const img = await readImage(f, 1024);
+                if (!img) { toast('读不了这张图'); return; }
+                ST.img = img;
                 app.renderScreen('advisor');
             });
         } });

@@ -17,7 +17,7 @@ import { createAiClient, aiBase } from './ai/client.js';
 import { createPush } from './ai/push.js';
 import { openSheet, closeSheet, hasSheet, toast, sysAlert, sysConfirm, download, bindEscape, esc, ico } from './ui/sheets.js';
 import { watchTheme, refreshSettings } from './ui/settings.js';
-import { photoAnalysisOn } from './ui/capture.js';
+import { photoAnalysisOn, resetCapture } from './ui/capture.js';
 import { onBoot as oobeOnBoot, onFirstSnapshot as oobeOnFirstSnapshot } from './ui/oobe.js';
 import { ensureShopRunner } from './ui/products.js';
 import { onShopLocalChange, shownTonight } from './ai/apply.js';
@@ -52,7 +52,7 @@ function boot() {
         onStorageError: msg => { const el = document.getElementById('sync-toast-el'); if (el) { el.textContent = msg; el.classList.add('show'); } } }).open();
     // 照片跟着记录走同一个主人(信封的 owner):登出后、离线首开(登录服务没加载出来)时,记录还属于刚才那个账号,照片也一样;
     //   以前按「Firebase 当前用户」分,登出时存的照片落在 local__ 下,再登录就找不到了
-    const photos = createPhotoStore({ indexedDB: window.indexedDB, uid: () => (store.state && store.state.owner) || 'local' });
+    const photos = createPhotoStore({ indexedDB: window.indexedDB, IDBKeyRange: window.IDBKeyRange, uid: () => (store.state && store.state.owner) || 'local' });
     let fbUser = null;
     const ai = createAiClient({ base: aiBase(location.hostname), getUser: () => fbUser, fetch: (u, i) => window.fetch(u, i), localStorage: window.localStorage, today });
 
@@ -249,6 +249,7 @@ function boot() {
                 try { ai.abort(); } catch (e) { }
                 ai.clearLocal(); photos.clearLegacyUnprefixed();
                 if (app.push) app.push.resetForUser();
+                resetCapture();   // 拍好还没分析的照片(只在内存)
                 SCREENS.forEach(sc => { if (typeof sc.resetForUser === 'function') try { sc.resetForUser(); } catch (e) { } });
             },
             // 登录后核一次顾问开通;核成了就补「新的一天」那次今晚(核不成不再追着核;页面在后台时 tonight.js 自己会跳过,等切回来)
